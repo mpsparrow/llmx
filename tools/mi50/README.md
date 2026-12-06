@@ -36,6 +36,7 @@ MTP drafting on and off, and tool calls through Open WebUI.
 | `llmx_rtx_route` | each router weight read once for up to 16 rows (every verify window, so drafting identity holds at any `--draft-max`): 4 rows 18.7 -> 14.5 us, the same picks |
 | `llmx_q6_k_head1/2/4` (`mi50_q6head.h`) | Q6_K 2048-wide 8-bit rows (LM head, draft head): a lane owns 24 bytes of every row as three 8-byte loads (gfx9 runs unaligned loads), its twin values in registers for the whole call, 4 rows a wave a step. Full head 1 column ~1 ms -> 600 us (694 GB/s), 4 columns 1437 -> 712 us in the model; wider calls launch per 4 columns so every column keeps the 1-column bits. Plain decode 114.4 -> 117.6 tok/s |
 | hcx's code read into L2 at its start (`GPU_CODE_PREFETCH_TO`) | a cold call's last block ~2 us sooner; in the model 18.5 -> 17.75 us a call, plain decode 117.3 -> 118.3 tok/s, the same bits |
+| the MoE step kernels' code read into L2 at their start (8-22 KB each, ~80 calls a token) | each 0.2-1.3 us shorter; plain decode 118.3 -> 119.2 tok/s, the same bits |
 | draft head on the first `LLMX_DRAFT_VOCAB` rows | a 1-row head 781 -> 276 us at 65536 |
 
 ## Tried and left off (with why)

@@ -5910,17 +5910,31 @@ __device__ inline void down_rows1(const MfDown& a) {
 
 // The fused decode moe_step (backend_core.hpp moe_step): gate+up of every routed entry with the shared expert as the last block row, then the down with the combine and the shared down.
 // The _w builds, the builds a chain count (_c2, _c4) and the grid with block rows fastest are described in docs/src/backends-gpu.md (moe_step).
+// mi50-qwen4: each step kernel first reads its code (8-22 KB of straight-line code, run once a call behind the step's expert weights,
+// which push it out of L2 between calls) into L2, as llmx_hcx_entry does (kernels/mi50_hcx.h; port.h, GPU_CODE_PREFETCH_TO).
+#define LLMX_STEP_CODE(stop) GPU_CODE_PREFETCH_TO(stop, threadIdx.x + 256u * ((blockIdx.x + blockIdx.y) % 2u), 512u)
 #define LLMX_STEP_UP_CN(name, KT, CN, QT)                                                                \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_up_##name(MfGateUpS a) {              \
+        const unsigned pf = LLMX_STEP_CODE(llmx_moe_step_up_##name##_stop);                               \
         if (blockIdx.x < a.s.rows && !a.s.typed) shared_gate_up<2, 1>(a.s, blockIdx.y, blockIdx.x);       \
         else gate_up<KT, 2, 1, CN, QT>(a, blockIdx.y, blockIdx.x);                                        \
+        code_keep(pf);                                                                                    \
     }                                                                                                     \
+    GPU_CODE_STOP(llmx_moe_step_up_##name##_stop)                                                         \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_up_##name##_w(MfGateUpS a) {          \
+        const unsigned pf = LLMX_STEP_CODE(llmx_moe_step_up_##name##_w_stop);                             \
         if (blockIdx.x < a.s.rows && !a.s.typed) shared_gate_up<kSteps, 2>(a.s, blockIdx.y, blockIdx.x);  \
         else gate_up<KT, kSteps, 2, CN, QT>(a, blockIdx.y, blockIdx.x);                                   \
-    }
-#define LLMX_STEP_DOWN_CN(name, KT, CN, QT) \
-    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_down_##name(MfDown a) { down<KT, CN, QT>(a); }
+        code_keep(pf);                                                                                    \
+    }                                                                                                     \
+    GPU_CODE_STOP(llmx_moe_step_up_##name##_w_stop)
+#define LLMX_STEP_DOWN_CN(name, KT, CN, QT)                                                               \
+    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_down_##name(MfDown a) {              \
+        const unsigned pf = LLMX_STEP_CODE(llmx_moe_step_down_##name##_stop);                             \
+        down<KT, CN, QT>(a);                                                                              \
+        code_keep(pf);                                                                                    \
+    }                                                                                                     \
+    GPU_CODE_STOP(llmx_moe_step_down_##name##_stop)
 #define LLMX_STEP(name, KT, QT)                   \
     LLMX_STEP_UP_CN(name, KT, 1, QT)              \
     LLMX_STEP_UP_CN(name##_c2, KT, 2, QT)         \
