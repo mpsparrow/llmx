@@ -11,7 +11,7 @@ mod) f=$2; o=$3; shift 3
   ls -la $D/$o.hipfb | awk "{print \$5, \$9}";;
 host) h=${2:-hcbench}; $I /opt/rocm/bin/hipcc -O2 -std=c++17 /src/tools/mi50/$h.cpp -o /hc/$h 2>&1 | grep -E "error" -A3 | head;;
 run) shift
-  docker run --rm --device /dev/kfd --device /dev/dri --group-add 44 --group-add 993 -v $D:/hc -w /hc llmx-build:rocm72 timeout 90 /hc/hcbench "$@";;
+  docker run --rm -e HC_COLS -e HC_NOBLK -e HC_WARM -e HC_THREADS --device /dev/kfd --device /dev/dri --group-add 44 --group-add 993 -v $D:/hc -w /hc llmx-build:rocm72 timeout 90 /hc/hcbench "$@";;
 runx) h=$2; shift 2
-  docker run --rm --device /dev/kfd --device /dev/dri --group-add 44 --group-add 993 -e HB_BITS -e HC_COLS -e HC_NOBLK -v $D:/hc -w /hc llmx-build:rocm72 timeout 120 /hc/$h "$@";;
+  docker run --rm --device /dev/kfd --device /dev/dri --group-add 44 --group-add 993 -e HB_BITS -e HC_COLS -e HC_NOBLK -e HC_WARM -v $D:/hc -w /hc llmx-build:rocm72 timeout 120 /hc/$h "$@";;
 esac

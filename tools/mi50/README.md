@@ -9,8 +9,8 @@ MTP drafting on and off, and tool calls through Open WebUI.
 
 | File | What it does |
 |---|---|
-| `hcbench.cpp` + `hcx.gpu` | the hyper-connection entry (inject + mix) at 4 x 2048 streams, low rank 256: `time`, `check` (two kernels' outputs), `rowwise` (an N-row launch against N one-row launches, bit for bit); `HC_COLS`, `HC_NOBLK` |
-| `calib.gpu` | calibration kernels: launch cost, a coalesced read of 2.2 MB, with and without a grid barrier |
+| `hcbench.cpp` + `hcx.gpu` | the hyper-connection entry (inject + mix) at 4 x 2048 streams, low rank 256, the engine's own code (`src/backends/gpu/kernels/mi50_hcx.h`): `time`, `check` (two kernels' outputs), `rowwise` (an N-row launch against N one-row launches, bit for bit), `stamps` (a `-DHCX_STAMPS` build: each phase's end over the blocks of one cold call); `HC_COLS`, `HC_NOBLK`, `HC_WARM`, `HC_THREADS` |
+| `calib.gpu` | calibration kernels: launch cost, a coalesced read of 2.2 MB, with and without a grid barrier, with stamps (`cal_up4s`), and straight-line against looped code (`cal_code_big` / `cal_code_loop`) |
 | `moebench.cpp` + `moek.gpu` + `mi50_k45.h` | an MoE step's routed gate/up rows (8 experts x 1024 x 2048, Q4_K / Q5_K) against a CPU dequantization; `MOE_SPREAD=1` reads 8 random experts of 256 |
 | `headbench.cpp` + `headk.gpu` | Q6_K rows at 2048 wide against the int8 twin (the LM head's 248320 rows): time, a CPU check, and `HB_BITS` (every column of an N-column run against the 1-column kernel, bit for bit) |
 | `attn.sh`, `segs.py`, `gaps.py`, `kdiff.py` | rocprofv3 trace tools: sparse attention by generated tokens; a drafted run split into plain / draft / verify passes; gaps between kernels; two traces' kernels a pass side by side |
@@ -35,6 +35,7 @@ MTP drafting on and off, and tool calls through Open WebUI.
 | pair unpacked once for every row (`load_pair`) | 3 rows 29.4 -> 28.4 us, 4 rows 36.3 -> 35.1, bits unchanged |
 | `llmx_rtx_route` | each router weight read once for up to 16 rows (every verify window, so drafting identity holds at any `--draft-max`): 4 rows 18.7 -> 14.5 us, the same picks |
 | `llmx_q6_k_head1/2/4` (`mi50_q6head.h`) | Q6_K 2048-wide 8-bit rows (LM head, draft head): a lane owns 24 bytes of every row as three 8-byte loads (gfx9 runs unaligned loads), its twin values in registers for the whole call, 4 rows a wave a step. Full head 1 column ~1 ms -> 600 us (694 GB/s), 4 columns 1437 -> 712 us in the model; wider calls launch per 4 columns so every column keeps the 1-column bits. Plain decode 114.4 -> 117.6 tok/s |
+| hcx's code read into L2 at its start (`GPU_CODE_PREFETCH_TO`) | a cold call's last block ~2 us sooner; in the model 18.5 -> 17.75 us a call, plain decode 117.3 -> 118.3 tok/s, the same bits |
 | draft head on the first `LLMX_DRAFT_VOCAB` rows | a 1-row head 781 -> 276 us at 65536 |
 
 ## Tried and left off (with why)
@@ -54,6 +55,20 @@ MTP drafting on and off, and tool calls through Open WebUI.
 - **GSQ-RCO IQ3_XXS model.** +2% perplexity, 62 vs 65 tok/s in llama.cpp, and llmx faults on the file (upstream's too).
 
 | decode sparse attention on 64-id splits (calls of at most 16 rows; prompts keep 256) | Qwen4's 16 heads x 9 splits were 144 blocks of per-slot load chains: once ~250 tokens are generated (attention reads them all, the prompt through its selection) 56 + 5 us a layer -> 27 + 11 us; tg400 after a 512 prompt 113.8 -> 115.1 tok/s, tg128 -0.3% |
+
+## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
+
+| phase ends at (us from the first block's start) | median | last block |
+|---|---:|---:|
+| activations, down weights, y twin | 6.1 | 9.3 |
+| down dots | 7.0 | 10.4 |
+| grid barrier | 11.4 | 11.7 |
+| low (every block: 8 partials a value, its twin) | 13.8 | 15.0 |
+| up dots + chunk mix | 14.9 | 17.8 |
+
+A plain cold read of the same 2.2 MB ends by 4.6 us. Without the activation loads the call is ~1.2 us shorter; without the
+weight loads it is still 14.3 us back to back, and without both 14.4 us end to end: the call is a chain of dependent steps (loads,
+y twin, dots, barrier, partials, low, up, mix), not bandwidth. Non-temporal weight loads changed nothing.
 
 ## Where a drafted cycle goes (rocprofv3 trace split at head calls, `segs.py`, 2026-12-06)
 
@@ -76,6 +91,9 @@ is its cap. `llmx generate` uses the plain rest rule instead, which drafts at a 
   a score near a tie picks another expert. Gate at 5.61 +- 0.02 and check a suspicious shift row by row (printf in a debug build).
 - Bench decode after a short prompt hides attention: its cost grows with generated tokens to a ceiling at ~250 (attn.sh), where
   chat replies live. The server's own log line (`request: ... tok/s, ms a pass`) is the serving number; counting SSE chunks undercounts.
+- Harness kernels that do not keep the GPU busy run at idle clocks: 2048 FMAs a wave measured as ~0.9 GHz. In decode the MI50 runs
+  1800 MHz (dips to 1556) with HBM at 1000 MHz, power at its 178 W cap (the cap's maximum on this board); forcing the `high`
+  performance level changed nothing. Straight-line code costs little: 29 KB of it ~2 us over a looped version.
 - Compare like for like: rocprofv3 kernel durations of both kernels under the same conditions; back-to-back averages flatter.
 - A wave's loads return in issue order: issue what the first computation needs first.
 - `__syncthreads` waits for every outstanding load; `lds_sync` (port.h) waits for LDS only.

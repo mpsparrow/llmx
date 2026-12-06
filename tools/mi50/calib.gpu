@@ -69,3 +69,40 @@ extern "C" __global__ void __launch_bounds__(256, 4) cal_up4(A a) {
     const float v = read_upfront<3>(a, W, gw, threadIdx.x % 64);
     if (v == 123.0f) a.out[threadIdx.x] = v;
 }
+// cal_up4 with hcx's phase stamps (hcbench stamps): stamp 0 at the start, 1 to 5 once every load of the block has returned.
+extern "C" __global__ void __launch_bounds__(256, 4) cal_up4s(A a) {
+    unsigned long long* st = (unsigned long long*)(a.part + (2 << 20) / 4 + 262144);
+    if (threadIdx.x == 0) st[blockIdx.x * 8] = __builtin_amdgcn_s_memrealtime();
+    const unsigned W = gridDim.x * 4, gw = blockIdx.x * 4 + threadIdx.x / 64;
+    const float v = read_upfront<3>(a, W, gw, threadIdx.x % 64);
+    if (v == 123.0f) a.out[threadIdx.x] = v;
+    __syncthreads();
+    if (threadIdx.x == 0)
+        for (int i = 1; i < 6; ++i) st[blockIdx.x * 8 + i] = __builtin_amdgcn_s_memrealtime();
+}
+// Instruction fetch: 2048 independent-chain FMAs a wave, straight-line (~16 KB of code) or a 16-trip loop of 128 (~1 KB);
+// one wave a CU so the ALU time is small and the same for both, and any difference is the code's fetch on a launch's cold cache.
+namespace {
+template <int UNROLL_ALL>
+__device__ inline float fma_chain(float x) {
+    float a0 = x, a1 = x + 1.f, a2 = x + 2.f, a3 = x + 3.f;
+    if constexpr (UNROLL_ALL) {
+#pragma unroll
+        for (int i = 0; i < 512; ++i) a0 = fmaf(a0, 1.0001f, 0.5f), a1 = fmaf(a1, 0.9999f, 0.25f), a2 = fmaf(a2, 1.0002f, 0.125f), a3 = fmaf(a3, 0.9998f, 0.0625f);
+    } else {
+#pragma unroll 1
+        for (int o = 0; o < 16; ++o)
+#pragma unroll
+            for (int i = 0; i < 32; ++i) a0 = fmaf(a0, 1.0001f, 0.5f), a1 = fmaf(a1, 0.9999f, 0.25f), a2 = fmaf(a2, 1.0002f, 0.125f), a3 = fmaf(a3, 0.9998f, 0.0625f);
+    }
+    return a0 + a1 + a2 + a3;
+}
+}
+extern "C" __global__ void __launch_bounds__(64) cal_code_big(A a) {
+    const float v = fma_chain<1>((float)threadIdx.x);
+    if (v == 123.0f) a.out[threadIdx.x] = v;
+}
+extern "C" __global__ void __launch_bounds__(64) cal_code_loop(A a) {
+    const float v = fma_chain<0>((float)threadIdx.x);
+    if (v == 123.0f) a.out[threadIdx.x] = v;
+}

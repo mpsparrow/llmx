@@ -4,6 +4,7 @@
 //   hcbench check <moduleA> <kernelA> <gridA> <moduleB> <kernelB> <gridB>   same inputs, outputs compared
 // A module is a code object bundle as llmx builds them (clang++ -x hip --cuda-device-only ... -o X.hipfb).
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -127,7 +128,8 @@ static void launch(hipFunction_t f, unsigned grid, HcEntry a) {
         if (k.first == f && k.second) a.part += (2 << 20) / sizeof(float);
     size_t sz = sizeof(a);
     void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &a, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END};
-    CK(hipModuleLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, nullptr, nullptr, cfg));
+    static const unsigned threads = std::getenv("HC_THREADS") ? (unsigned)std::atoi(std::getenv("HC_THREADS")) : 256u;   // HC_THREADS: calibration blocks
+    CK(hipModuleLaunchKernel(f, grid, 1, 1, threads, 1, 1, 0, nullptr, nullptr, cfg));
 }
 
 struct Out {
@@ -241,6 +243,37 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < A.low.size(); ++i) bad += std::memcmp(&A.low[i], &B.low[i], 4) != 0;
         for (size_t i = 0; i < A.oq.size(); ++i) bad += A.oq[i] != B.oq[i];
         std::printf("rowwise: %zu of %zu out/low/twin values differ in bits over %u rows\n", bad, A.out.size() + A.low.size() + A.oq.size(), n);
+        return 0;
+    }
+    if (mode == "stamps" && argc >= 5) {
+        // a module built with -DHCX_STAMPS: one launch after warm-up, then each phase end's spread (s_memrealtime at the device's wall clock rate) over the blocks, in us from the
+        // first block's start (0 start, 1 y twin, 2 down dots, 3 grid barrier, 4 low, 5 up and mix)
+        hipFunction_t f = load(argv[2], argv[3]);
+        const unsigned grid = (unsigned)std::atoi(argv[4]);
+        HcEntry a = args(s, (200 + SETS / 2) % SETS);
+        for (int i = 0; i < 200; ++i) launch(f, grid, args(s, i % SETS));
+        CK(hipDeviceSynchronize());
+        launch(f, grid, a);
+        if (std::getenv("HC_WARM")) {   // the same weights again, right behind: the down rows are in L2 (2.2 MB of its 4 MB)
+            CK(hipDeviceSynchronize());
+            launch(f, grid, a);
+        }
+        CK(hipDeviceSynchronize());
+        std::vector<unsigned long long> st(grid * 8);
+        CK(hipMemcpy(st.data(), (const char*)s.part + (2 << 20) + (1 << 20), st.size() * 8, hipMemcpyDeviceToHost));
+        int khz = 0;
+        CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, 0));
+        const double tick_us = 1e3 / khz;
+        std::printf("  wall clock %d kHz\n", khz);
+        unsigned long long t0 = ~0ull;
+        for (unsigned b = 0; b < grid; ++b) t0 = std::min(t0, st[b * 8]);
+        const char* names[7] = {"start", "y twin", "down dots", "grid barrier", "low", "up + mix", "(y math, wave 0)"};
+        for (int i = 0; i < 7; ++i) {
+            std::vector<double> v;
+            for (unsigned b = 0; b < grid; ++b) v.push_back((st[b * 8 + i] - t0) * tick_us);
+            std::sort(v.begin(), v.end());
+            std::printf("  %-13s min %6.2f  median %6.2f  max %6.2f us\n", names[i], v[0], v[v.size() / 2], v.back());
+        }
         return 0;
     }
     std::fprintf(stderr, "bad mode\n");
