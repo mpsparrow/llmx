@@ -1,0 +1,383 @@
+// mi50-qwen4: q8bench's module: a plain coalesced read of Q8_0 rows (the ceiling) and row kernels under test; int16.gpu's row-call
+// and held helpers are copied below so this compiles alone (the engine's own kernels are timed from its built module).
+#include "backends/gpu/kernels/port.h"
+#include "backends/gpu/kernels/quant.h"
+#include "backends/gpu/kernels/rows.h"
+
+namespace {
+constexpr int kThreads = 256;
+constexpr bool kWave64 = GPU_WAVE == 64;
+// The wave sums of a lane's NV values by the same xor tree, transposed: each level halves the values a lane holds, keeping the half its bit m selects plus its partner's copy, as wave_sum adds.
+// Every sum so has wave_sum's bits; once one value is left the levels below are wave_sum's, and lane l holds sum k = l / (warpSize / NV).
+template <int H, int NV>
+__device__ inline void halve(float (&v)[NV], int lane, int m) {
+    const bool up = lane & m;
+#pragma unroll
+    for (int j = 0; j < H; ++j) {
+        const float give = up ? v[j] : v[j + H], keep = up ? v[j + H] : v[j];
+        v[j] = keep + lane_xor(give, m);
+    }
+    if constexpr (H > 1) halve<H / 2>(v, lane, m / 2);
+}
+template <int NV>
+__device__ inline float wave_sums(float (&v)[NV], int lane, int& k) {
+    static_assert(NV >= 1 && NV <= 64 && (NV & (NV - 1)) == 0, "a power of two values, at most the widest wave's 64 lanes");
+    // On a narrower wave the caller passes at most its lanes' values (store_sums), so warpSize / NV is never 0.
+    if constexpr (NV > 1) halve<NV / 2>(v, lane, warpSize / 2);
+    k = lane / (warpSize / NV);
+    return wave_sum(v[0], warpSize / (2 * NV));
+}
+
+// A row kernel call: up to three projections of one twin, their output rows numbered one after another, projection 0's from 0 and projection p's from start[p - 1] on.
+struct RowCall {
+    const unsigned char* w[3];
+    float* y[3];
+    unsigned long long nout[3];
+    unsigned long long start[2];   // the first rows of projections 1 and 2, projection 0 starting at row 0
+    unsigned long long total;
+    unsigned nproj;
+    unsigned cluster;   // the lanes a K-type row takes (k_rows); Q8_0's row kernels take a wave a row
+    const float* f[3];  // each projection's F32 factor for a type with one (KFactor), null without it
+};
+// Row o of a call: its weight row, its output for column 0 and its projection's output count.
+struct Row {
+    const unsigned char* w;
+    float* y;
+    unsigned long long nout;
+    const float* f;
+};
+// The kernels pass o through readfirstlane: it is one wave's, so the projection is chosen in scalar registers, which measured 3 to 4 percent faster on the 8B's rows.
+// The projection's fields are picked by adding differences, not by selecting between fields, which the compiler folds into an indexed load that keeps a routed call's copy in scratch.
+__device__ inline Row row_of(const RowCall& c, unsigned long long o, unsigned long long row_bytes) {
+    const bool p1 = c.nproj > 1 && o >= c.start[0], p2 = c.nproj > 2 && o >= c.start[1];
+    const auto pick = [&](unsigned long long a, unsigned long long b, unsigned long long d) { return a + (p1 ? b - a : 0) + (p2 ? d - b : 0); };
+    const unsigned long long local = o - pick(0, c.start[0], c.start[1]);
+    // Through the global space, so the compiler keeps global loads rather than flat ones, whose waits also hold the scalar loads.
+    const unsigned char* w = (const unsigned char*)(const GPU_GLOBAL_SPACE unsigned char*)pick((unsigned long long)c.w[0], (unsigned long long)c.w[1], (unsigned long long)c.w[2]);
+    float* y = (float*)(GPU_GLOBAL_SPACE float*)pick((unsigned long long)c.y[0], (unsigned long long)c.y[1], (unsigned long long)c.y[2]);
+    const float* f = (const float*)pick((unsigned long long)c.f[0], (unsigned long long)c.f[1], (unsigned long long)c.f[2]);
+    return {w + local * row_bytes, y + local, pick(c.nout[0], c.nout[1], c.nout[2]), f};
+}
+
+// A row build's columns: column c reads twin column x(c) and writes output column y(c), c itself for a plain call.
+struct Cols {
+    __device__ unsigned long long x(int c) const { return (unsigned long long)c; }
+    __device__ unsigned long long y(int c) const { return (unsigned long long)c; }
+    __device__ void store(float* y, float s, int add, unsigned long long) const { *y = add ? *y + s : s; }
+};
+// A grouped routed call's columns, one expert's entries e[0..n): column c reads entry e[c]'s twin column e[c] / per and writes entry e[c]'s outputs; a column past n reads entry e[0]'s and stores nothing.
+template <int C>
+struct EntryCols {
+    const unsigned* e;
+    unsigned long long xs[C];
+    __device__ EntryCols(const unsigned* entries, int n, unsigned long long per) : e(entries) {
+#pragma unroll
+        for (int c = 0; c < C; ++c) xs[c] = entries[c < n ? c : 0] / per;
+    }
+    __device__ unsigned long long x(int c) const { return xs[c]; }
+    __device__ unsigned long long y(int c) const { return e[c]; }
+    __device__ void store(float* y, float s, int add, unsigned long long) const { *y = add ? *y + s : s; }
+};
+// One column whose output row o is also channel o of a ring convolution with its input as residual, as llmx_conv_ring computes it for one row of a view (kernels/f32.gpu).
+// The row's sum is stored, then the channel's history read, the sum written to the ring at len mod R and (sum + acc) / divisor stored or added to the output.
+struct ConvCols : Cols {
+    const float* w;
+    float* ring;
+    float* out;
+    unsigned C, T, R, len;
+    float divisor;
+    int accumulate;
+    __device__ void store(float* y, float s, int add, unsigned long long c) const {
+        *y = add ? *y + s : s;
+        float h[3] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (unsigned j = 0; j < 3; ++j)
+            if (j + 1 < T && len > j) h[j] = ring[(unsigned long long)((len - 1 - j) % R) * C + c];
+        float acc = 0.0f;
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k)
+            if (k < T) {
+                const unsigned lag = T - 1 - k;
+                const float sample = lag == 0 ? s : lag == 1 ? h[0] : lag == 2 ? h[1] : h[2];
+                const float wt = w[c * T + k];
+                acc = k ? fmaf(wt, sample, acc) : wt * sample;
+            }
+        ring[(unsigned long long)(len % R) * C + c] = s;
+        const float sum = s + acc, value = divisor == 1.0f ? sum : sum / divisor;
+        out[c] = accumulate ? out[c] + value : value;
+    }
+};
+
+// Sum s of the wave's row j and column c, stored by its writer lane unless the column is past the call or the row past the end.
+// The lane picks its row from the wave's rows r, which sit in scalar registers, so no lane reads the call's arguments again.
+template <int R, typename M>
+__device__ inline void store_sum(const Row (&r)[R], float s, int j, int c, bool writer, unsigned long long o, unsigned long long total, int ncols, int add, const M& m) {
+    if (!writer || c >= ncols || o + j >= total) return;
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+        if (j == i) {
+            m.store(r[i].y + m.y(c) * r[i].nout, s, add, o + j);
+        }
+}
+// The R * C sums of a wave's rows o to o + R - 1 and its columns by one transposed tree, each written by its own lane; a column past the call or a row past the end is summed and not stored.
+template <int R, int C, typename M = Cols>
+__device__ inline void store_sums(float (&acc)[R][C], const Row (&r)[R], int lane, unsigned long long o, unsigned long long total, int ncols, int add, const M& m = M{}) {
+    float v[R * C];
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int c = 0; c < C; ++c) v[j * C + c] = acc[j][c];
+    // A target that may run 32-lane waves sums a 64-value build in parts of 32, each sum keeping the one tree's bits; gfx9 runs only 64-lane waves, so it keeps one tree, decided at compile time so no dead path holds registers.
+    constexpr int NV = R * C, NP = NV < 32 ? NV : 32;
+    if constexpr (kWave64 || NV <= 32) {
+        int k;
+        const float s = wave_sums<NV>(v, lane, k);
+        store_sum<R>(r, s, k / C, k % C, lane % (warpSize / NV) == 0, o, total, ncols, add, m);
+    } else {
+#pragma unroll
+        for (int p = 0; p < NV; p += NP) {
+            float part[NP];
+#pragma unroll
+            for (int i = 0; i < NP; ++i) part[i] = v[p + i];
+            int k;
+            const float s = wave_sums<NP>(part, lane, k);
+            store_sum<R>(r, s, (p + k) / C, (p + k) % C, lane % (warpSize / NP) == 0, o, total, ncols, add, m);
+        }
+    }
+}
+
+// A held row's weight words, a step each, loaded before any product.
+template <int NS>
+struct HeldLoads {
+    gpu_words<4> t4[NS];
+    unsigned t5[NS];
+};
+// Steps past the row's blocks load its last block and add nothing, so no step branches and every load issues before the first wait.
+template <int NS>
+__device__ inline void held_loads(HeldLoads<NS>& l, const unsigned* w, unsigned blocks, int lane) {
+    const unsigned hl = lane & 1, span = warpSize / 2, b0 = lane >> 1;
+#pragma unroll
+    for (int d = 0; d < NS; ++d) {
+        const unsigned bd = b0 + d * span, bc = bd < blocks ? bd : blocks - 1, start = bc * kQ8 + 18 * hl, sh = start & 2, wi = start >> 2;
+        l.t4[d] = *(const gpu_words<4>*)(w + wi);
+        l.t5[d] = w[wi + 3 + (hl == 0 || sh ? 1 : 0)];
+    }
+}
+// The lane's part of the row's product against the twin in LDS; every step's twin and scale leave LDS before the first product, so the reads issue together.
+template <int NS>
+__device__ inline float held_dot(const HeldLoads<NS>& l, const int4* sq, const float* sd, unsigned blocks, int lane) {
+    const unsigned hl = lane & 1, span = warpSize / 2, b0 = lane >> 1;
+    int4 xs[NS];
+    float xd[NS];
+#pragma unroll
+    for (int d = 0; d < NS; ++d) {
+        const unsigned bd = b0 + d * span, bc = bd < blocks ? bd : blocks - 1;
+        xs[d] = sq[2 * bc + hl];
+        xd[d] = sd[bc];
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int d = 0; d < NS; ++d) {
+        const unsigned bd = b0 + d * span, bc = bd < blocks ? bd : blocks - 1, start = bc * kQ8 + 18 * hl, sh = start & 2, s0 = sh + 2 * (1 - hl);
+        const int4 xq = xs[d];
+        const bool next = s0 == 4;
+        const unsigned t0 = l.t4[d].x, t1 = l.t4[d].y, t2 = l.t4[d].z, t3 = l.t4[d].w, t5d = l.t5[d];
+        const unsigned u0 = next ? t1 : t0, u1 = next ? t2 : t1, u2 = next ? t3 : t2, u3 = next ? t5d : t3, n = s0 & 3;
+        int s = word_dot((int)byte_align(u1, u0, n), xq.x, 0, (signed char)0);
+        s = word_dot((int)byte_align(u2, u1, n), xq.y, s, (signed char)0);
+        s = word_dot((int)byte_align(u3, u2, n), xq.z, s, (signed char)0);
+        s = word_dot((int)byte_align(t5d, u3, n), xq.w, s, (signed char)0);
+        const int own = (int)(t0 >> (8 * sh)) & 0xffff;
+        const int partner = pair_lane(own);
+        const float dw = __half2float(__ushort_as_half((unsigned short)(hl ? partner : own)));
+        const float next_acc = fmaf(dw * xd[d], (float)s, acc);
+        acc = bd < blocks ? next_acc : acc;
+    }
+    return acc;
+}
+
+// One row a wave, a row of at most NS spans of blocks: all of its steps' loads issue before any product, in one pass, so it gives the one-row build's bits.
+// A wave whose lanes all take the row's steps together measured 3 to 15 percent faster than the builds it replaces on an MI50 (docs/STATUS.md, Held one-column Q8_0 rows).
+template <int NS>
+__device__ void q8_0_half_held(const RowCall& rc, const signed char* q, const float* dx, unsigned long long nin, int add, unsigned bx) {
+    const int lanes = warpSize, lane = threadIdx.x % lanes;
+    const unsigned blocks = (unsigned)(nin / 32);
+    const unsigned long long o = (unsigned long long)bx * (kThreads / lanes) + threadIdx.x / lanes;
+    // The twin goes into LDS once a block, so a wave loads only its row's weights; every wave meets the barrier, a wave past the call's rows loading the last row.
+    constexpr int XQ = NS * 64, XF = (XQ + kThreads - 1) / kThreads, XD = (NS * 32 + kThreads - 1) / kThreads;
+    __shared__ int4 sq[XQ];
+    __shared__ float sd[NS * 32];
+    int4 fq[XF];
+    float fd[XD];
+#pragma unroll
+    for (int i = 0; i < XF; ++i) {
+        const unsigned t = threadIdx.x + i * kThreads;
+        fq[i] = t < 2 * blocks ? *(const int4*)(q + 16ull * t) : int4{0, 0, 0, 0};
+    }
+#pragma unroll
+    for (int i = 0; i < XD; ++i) {
+        const unsigned t = threadIdx.x + i * kThreads;
+        fd[i] = t < blocks ? dx[t] : 0.0f;
+    }
+    const unsigned long long oc = o < rc.total ? o : rc.total - 1;
+    // The weight base is the wave's, in scalar registers; the output pointer stays per lane, since both in scalar form took 48 us against 8 at 2048 rows of 2048 on an MI50.
+    const unsigned* w = (const unsigned*)row_of(rc, first_lane((unsigned)oc), blocks * kQ8).w;
+    HeldLoads<NS> l;
+    held_loads(l, w, blocks, lane);
+    schedule_barrier();
+#pragma unroll
+    for (int i = 0; i < XF; ++i) {
+        const unsigned t = threadIdx.x + i * kThreads;
+        if (t < 2 * blocks) sq[t] = fq[i];
+    }
+#pragma unroll
+    for (int i = 0; i < XD; ++i) {
+        const unsigned t = threadIdx.x + i * kThreads;
+        if (t < blocks) sd[t] = fd[i];
+    }
+    __syncthreads();
+    if (o >= rc.total) return;
+    const float v = wave_sum(held_dot(l, sq, sd, blocks, lane));
+    if (lane == 0) {
+        float* y = row_of(rc, o, blocks * kQ8).y;
+        *y = add ? *y + v : v;
+    }
+}
+
+}  // namespace
+
+// A wave a row, the row's bytes read as dwords lane + 64 j (every load coalesced, issued before any is used): the ceiling.
+template <int NS>
+__device__ void q8_read(const RowCall& rc, unsigned long long nin, unsigned bx) {
+    const unsigned lane = threadIdx.x % 64, blocks = (unsigned)(nin / 32), words = blocks * kQ8 / 4;
+    const unsigned long long o = (unsigned long long)bx * 4 + threadIdx.x / 64;
+    const unsigned long long oc = o < rc.total ? o : rc.total - 1;
+    const unsigned* w = (const unsigned*)row_of(rc, first_lane((unsigned)oc), blocks * kQ8).w;
+    constexpr int J = (NS * 32 * 34 / 4 + 63) / 64;
+    unsigned v[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) v[j] = lane + 64u * j < words ? w[lane + 64u * j] : 0u;
+    unsigned s = 0;
+#pragma unroll
+    for (int j = 0; j < J; ++j) s += v[j];
+    if (s == 0x12345678u && o < rc.total) row_of(rc, o, blocks * kQ8).y[0] = (float)s;
+}
+extern "C" __global__ void __launch_bounds__(kThreads) q8_read4(RowCall c, const signed char*, const float*, unsigned long long nin, int, int) { q8_read<4>(c, nin, blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(kThreads) q8_read2(RowCall c, const signed char*, const float*, unsigned long long nin, int, int) { q8_read<2>(c, nin, blockIdx.x); }
+// The engine's held build compiled here, to check the harness against the engine module.
+extern "C" __global__ void __launch_bounds__(kThreads) ref_held4(RowCall c, const signed char* q, const float* dx, unsigned long long nin, int, int add) { q8_0_half_held<4>(c, q, dx, nin, add, blockIdx.x); }
+// The ceiling at other read shapes: 16-byte loads a lane (a row's 272 words over 64 lanes), and a row split over W waves.
+template <int W>
+__device__ void q8_read16(const RowCall& rc, unsigned long long nin, unsigned bx) {
+    const unsigned lane = threadIdx.x % 64, blocks = (unsigned)(nin / 32), words = blocks * kQ8 / 16;   // uint4 words a row
+    const unsigned long long wv = (unsigned long long)bx * 4 + threadIdx.x / 64, o = wv / W, part = wv % W;
+    const unsigned long long oc = o < rc.total ? o : rc.total - 1;
+    const uint4* w = (const uint4*)row_of(rc, oc, blocks * kQ8).w;
+    const unsigned per = (words + W - 1) / W, w0 = part * per, w1 = min(words, w0 + per);
+    uint4 v[5];
+#pragma unroll
+    for (int j = 0; j < 5; ++j) v[j] = w0 + lane + 64u * j < w1 ? w[w0 + lane + 64u * j] : uint4{0, 0, 0, 0};
+    unsigned s = 0;
+#pragma unroll
+    for (int j = 0; j < 5; ++j) s += v[j].x + v[j].y + v[j].z + v[j].w;
+    if (s == 0x12345678u && o < rc.total) row_of(rc, o, blocks * kQ8).y[0] = (float)s;
+}
+extern "C" __global__ void __launch_bounds__(kThreads) q8_read16_1(RowCall c, const signed char*, const float*, unsigned long long nin, int, int) { q8_read16<1>(c, nin, blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(kThreads) q8_read16_2(RowCall c, const signed char*, const float*, unsigned long long nin, int, int) { q8_read16<2>(c, nin, blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(kThreads) q8_read16_4(RowCall c, const signed char*, const float*, unsigned long long nin, int, int) { q8_read16<4>(c, nin, blockIdx.x); }
+
+// mi50-qwen4: q8_0_half_held's one-column rows with each row on WS waves of a block: wave k of a row takes steps
+// [k NS / WS, (k + 1) NS / WS) of every lane with the held build's lane, block and order, its loads issued first; it starts each
+// lane's sum from the wave before's (LDS, after one barrier a split) and the row's last wave sums the lanes by wave_sum, so every
+// row has the held build's bits. A row on one wave read its 4352 bytes at ~650 GB/s (q8bench), two waves a row run at ~730.
+template <int NS, int WS>
+__device__ void q8_held_split(const RowCall& rc, const signed char* q, const float* dx, unsigned long long nin, int add, unsigned bx) {
+    static_assert(NS % WS == 0 && kThreads / 64 % WS == 0, "whole steps a wave, whole rows a block");
+    constexpr int SW = NS / WS, RB = kThreads / 64 / WS;   // steps a wave, rows a block
+    const int lane = threadIdx.x % 64;
+    const unsigned wave = threadIdx.x / 64, k = wave % WS, rw = wave / WS;
+    const unsigned blocks = (unsigned)(nin / 32), hl = lane & 1, span = 32, b0 = lane >> 1;
+    const unsigned long long o = (unsigned long long)bx * RB + rw;
+    constexpr int XQ = NS * 64, XF = (XQ + kThreads - 1) / kThreads, XD = (NS * 32 + kThreads - 1) / kThreads;
+    __shared__ int4 sq[XQ];
+    __shared__ float sd[NS * 32];
+    __shared__ float carry[WS > 1 ? WS - 1 : 1][RB][64];
+    int4 fq[XF];
+    float fd[XD];
+#pragma unroll
+    for (int i = 0; i < XF; ++i) {
+        const unsigned t = threadIdx.x + i * kThreads;
+        fq[i] = t < 2 * blocks ? *(const int4*)(q + 16ull * t) : int4{0, 0, 0, 0};
+    }
+#pragma unroll
+    for (int i = 0; i < XD; ++i) {
+        const unsigned t = threadIdx.x + i * kThreads;
+        fd[i] = t < blocks ? dx[t] : 0.0f;
+    }
+    const unsigned long long oc = o < rc.total ? o : rc.total - 1;
+    const unsigned* w = (const unsigned*)row_of(rc, first_lane((unsigned)oc), blocks * kQ8).w;
+    gpu_words<4> t4[SW];
+    unsigned t5[SW];
+#pragma unroll
+    for (int e = 0; e < SW; ++e) {
+        const unsigned d = k * SW + e, bd = b0 + d * span, bc = bd < blocks ? bd : blocks - 1, start = bc * kQ8 + 18 * hl, sh = start & 2, wi = start >> 2;
+        t4[e] = *(const gpu_words<4>*)(w + wi);
+        t5[e] = w[wi + 3 + (hl == 0 || sh ? 1 : 0)];
+    }
+    schedule_barrier();
+#pragma unroll
+    for (int i = 0; i < XF; ++i) {
+        const unsigned t = threadIdx.x + i * kThreads;
+        if (t < 2 * blocks) sq[t] = fq[i];
+    }
+#pragma unroll
+    for (int i = 0; i < XD; ++i) {
+        const unsigned t = threadIdx.x + i * kThreads;
+        if (t < blocks) sd[t] = fd[i];
+    }
+    __syncthreads();
+    int4 xs[SW];
+    float xd[SW];
+#pragma unroll
+    for (int e = 0; e < SW; ++e) {
+        const unsigned d = k * SW + e, bd = b0 + d * span, bc = bd < blocks ? bd : blocks - 1;
+        xs[e] = sq[2 * bc + hl];
+        xd[e] = sd[bc];
+    }
+    // The wave's steps, each lane's sum continued from the wave before's: a barrier a split, every wave meeting each.
+    float acc = 0.0f;
+#pragma unroll
+    for (int split = 0; split < WS; ++split) {
+        if ((int)k == split) {
+            if (split > 0) acc = carry[split - 1][rw][lane];
+#pragma unroll
+            for (int e = 0; e < SW; ++e) {
+                const unsigned d = k * SW + e, bd = b0 + d * span, bc = bd < blocks ? bd : blocks - 1, start = bc * kQ8 + 18 * hl, sh = start & 2, s0 = sh + 2 * (1 - hl);
+                const int4 xq = xs[e];
+                const bool next = s0 == 4;
+                const unsigned t0 = t4[e].x, t1 = t4[e].y, t2 = t4[e].z, t3 = t4[e].w, t5d = t5[e];
+                const unsigned u0 = next ? t1 : t0, u1 = next ? t2 : t1, u2 = next ? t3 : t2, u3 = next ? t5d : t3, n = s0 & 3;
+                int s = word_dot((int)byte_align(u1, u0, n), xq.x, 0, (signed char)0);
+                s = word_dot((int)byte_align(u2, u1, n), xq.y, s, (signed char)0);
+                s = word_dot((int)byte_align(u3, u2, n), xq.z, s, (signed char)0);
+                s = word_dot((int)byte_align(t5d, u3, n), xq.w, s, (signed char)0);
+                const int own = (int)(t0 >> (8 * sh)) & 0xffff;
+                const int partner = pair_lane(own);
+                const float dw = __half2float(__ushort_as_half((unsigned short)(hl ? partner : own)));
+                const float next_acc = fmaf(dw * xd[e], (float)s, acc);
+                acc = bd < blocks ? next_acc : acc;
+            }
+            if (split < WS - 1) carry[split][rw][lane] = acc;
+        }
+        if (split < WS - 1) __syncthreads();
+    }
+    if ((int)k != WS - 1 || o >= rc.total) return;
+    const float v = wave_sum(acc);
+    if (lane == 0) {
+        float* y = row_of(rc, o, blocks * kQ8).y;
+        *y = add ? *y + v : v;
+    }
+}
+extern "C" __global__ void __launch_bounds__(kThreads) q8_split4_2(RowCall c, const signed char* q, const float* dx, unsigned long long nin, int, int add) { q8_held_split<4, 2>(c, q, dx, nin, add, blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(kThreads) q8_split4_4(RowCall c, const signed char* q, const float* dx, unsigned long long nin, int, int add) { q8_held_split<4, 4>(c, q, dx, nin, add, blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(kThreads) q8_split4_1(RowCall c, const signed char* q, const float* dx, unsigned long long nin, int, int add) { q8_held_split<4, 1>(c, q, dx, nin, add, blockIdx.x); }

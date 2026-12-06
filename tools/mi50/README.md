@@ -14,6 +14,7 @@ MTP drafting on and off, and tool calls through Open WebUI.
 | `moebench.cpp` + `moek.gpu` + `mi50_k45.h` | an MoE step's routed gate/up rows (8 experts x 1024 x 2048, Q4_K / Q5_K) against a CPU dequantization; `MOE_SPREAD=1` reads 8 random experts of 256 |
 | `headbench.cpp` + `headk.gpu` | Q6_K rows at 2048 wide against the int8 twin (the LM head's 248320 rows): time, a CPU check, and `HB_BITS` (every column of an N-column run against the 1-column kernel, bit for bit) |
 | `attn.sh`, `segs.py`, `gaps.py`, `kdiff.py` | rocprofv3 trace tools: sparse attention by generated tokens; a drafted run split into plain / draft / verify passes; gaps between kernels; two traces' kernels a pass side by side |
+| `q8bench.cpp` + `q8k.gpu` | Q8_0 one-column rows: the engine's compiled kernels straight from a built module (`int16dot.hipfb`) against kernels under test (compile with `-DLLMX_DOT16`, as the engine's dot module), a CPU check, bits against the engine's, and plain-read ceilings |
 | `routebench.cpp` | the fused step's route launch (MfRoute) at 256 experts x 2048, F32, top-8: times kernels and compares their picks; `RT_ROWS` |
 | `hc_exp.gpu`, `hcx_v1.gpu`, `hcx_v2.gpu` | earlier hc kernel versions, kept for the measurements below |
 
@@ -56,8 +57,11 @@ MTP drafting on and off, and tool calls through Open WebUI.
   **The grouped build (`_g4`, 4 heads share K/V) for one row**: 60-88 us. **The merge's max by a wave and its loads 8 splits ahead**: 10.6 us either way.
 - **Device copies on llmx_copy instead of HIP's** (a drafted verify saves ~112 inputs a pass at ~3.4 us each): drafted prose
   99.1 -> 94.5 tok/s, code unchanged; HIP's copies kept.
-- **The 4096 -> 2048 Q8_0 output rows** (`q8_0_half8_1h4`, 2048 rows, 40 calls a token) run ~560 GB/s against ~770 for the
-  2048-wide rows; a faster order must change the 1-row and the verify builds together (their bits are equal), not tried yet.
+- **The 4096 -> 2048 Q8_0 output rows** (`q8_0_half8_1h4`, 2048 rows, 40 calls a token; ~560 GB/s in the model): in q8bench the
+  engine's kernel runs 12.9 us (690 GB/s) against a plain read's ceiling of 12.2 us (two waves a row; one wave a 4352-byte row
+  reads at only ~200 GB/s, the rows' starts meeting the same channels). The same lanes and order split over 2 or 4 waves a row,
+  each continuing the lane's sum from the wave before through LDS, are bit for bit the held build's but no faster (12.9-13.2 us).
+  The 2048-wide rows (`q8_0_half8_1h2`) already run at the read's 830 GB/s. Nothing to take here.
 - **GSQ-RCO IQ3_XXS model.** +2% perplexity, 62 vs 65 tok/s in llama.cpp, and llmx faults on the file (upstream's too).
 
 | decode sparse attention on 64-id splits (calls of at most 16 rows; prompts keep 256) | Qwen4's 16 heads x 9 splits were 144 blocks of per-slot load chains: once ~250 tokens are generated (attention reads them all, the prompt through its selection) 56 + 5 us a layer -> 27 + 11 us; tg400 after a 512 prompt 113.8 -> 115.1 tok/s, tg128 -0.3% |
