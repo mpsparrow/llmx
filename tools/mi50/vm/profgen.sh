@@ -2,7 +2,7 @@
 # profgen.sh <build dir> [env]: rocprofv3 kernel stats of a drafted greedy generate (MTP, draft-max DM=3, LLMX_DRAFT_VOCAB=65536 unless env given, 256 tokens), per kernel
 b=$1; e=${2:-LLMX_DRAFT_VOCAB=65536}; dm=${DM:-3}
 out=/home/user/llmx/prof/gen-$b; mkdir -p $out; rm -rf $out/*
-docker run --rm ${e:+-e $e} --device /dev/kfd --device /dev/dri --group-add 44 --group-add 993 --ulimit memlock=-1 \
+docker run --rm ${e:+-e $e} ${LLMX_ENV2:+-e $LLMX_ENV2} --device /dev/kfd --device /dev/dri --group-add 44 --group-add 993 --ulimit memlock=-1 \
   -v /home/user/models/llmx:/models:ro -v /home/user/llmx/src/$b/llmx:/usr/local/bin/llmx:ro -v $out:/out -w /out \
   mixa3607/rocm-gfx906:10.1-complete-20261018172427 \
   sh -c "rocprofv3 --kernel-trace --stats -d /out -o run --output-format csv -- llmx generate /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf 'Write a detailed paragraph about the history of lighthouses and how their keepers lived.' --chat --temp 0 -n 256 --device rocm:0 --dtype int8 --lookup-storage file --kv-tokens 4096 --drafter embedded --draft-max $dm --verbose >/out/gen.txt 2>&1; chmod -R a+rwX /out"

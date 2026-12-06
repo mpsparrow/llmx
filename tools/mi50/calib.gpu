@@ -106,3 +106,19 @@ extern "C" __global__ void __launch_bounds__(64) cal_code_loop(A a) {
     const float v = fma_chain<0>((float)threadIdx.x);
     if (v == 123.0f) a.out[threadIdx.x] = v;
 }
+// The GDN replay's state access alone (llmx_gated_delta_rule_short_v4's pattern): blocks of 64 threads, a block (layer, V head, 32
+// columns), each lane 16 rows x 4 columns as 16-byte loads then stores, a 128 x 128 F32 matrix a head, 32 heads a layer, from one
+// slot into another. Grid = layers x 128.
+extern "C" __global__ void __launch_bounds__(64) cal_state_copy(A a) {
+    typedef float v4f __attribute__((ext_vector_type(4)));
+    const unsigned wg = blockIdx.x, layer = wg / 128, j = (wg % 128) / 4, blk = wg % 4, lid = threadIdx.x, part = lid & 7u, cg = lid >> 3u;
+    // layers cycle over 8 slots of 2 MB in the 35 MB down and up sets (a.up the target)
+    const unsigned long long m = (unsigned long long)(layer % 8) * 32 * 128 * 128 + (unsigned long long)j * 128 * 128 + blk * 32 + cg * 4;
+    const float* src = (const float*)a.down;
+    float* dst = (float*)a.up;
+    v4f s[16];
+#pragma unroll
+    for (unsigned ii = 0; ii < 16; ++ii) s[ii] = *(const v4f*)&src[m + (part + 8u * ii) * 128];
+#pragma unroll
+    for (unsigned ii = 0; ii < 16; ++ii) *(v4f*)&dst[m + (part + 8u * ii) * 128] = s[ii] * 1.0001f;
+}

@@ -4304,11 +4304,11 @@ extern "C" __global__ void llmx_norm_rope_streams(float* dst, const float* src, 
 
 // The linear attention's causal conv of four taps, then SiLU (backend.hpp, causal_conv_silu), a thread a channel, as the CPU's products in tap order, so a row is the same however its view is cut.
 // The layout of `tab` is in docs/src/backends-gpu.md, Kernel notes.
-extern "C" __global__ void llmx_causal_conv_silu(float* o, const float* x, const float* w, float* st, const unsigned* tab, unsigned C,
-                                                 unsigned long long slot, unsigned long long carried, unsigned chunk) {
-    const unsigned c = blockIdx.x * kThreads + threadIdx.x;
+__device__ inline void causal_conv_silu(float* o, const float* x, const float* w, float* st, const unsigned* tab, unsigned C,
+                                        unsigned long long slot, unsigned long long carried, unsigned chunk, unsigned bx, unsigned by) {
+    const unsigned c = bx * kThreads + threadIdx.x;
     if (c >= C) return;
-    const unsigned k = 1u + 5u * tab[0] + 2u * blockIdx.y, v = tab[k], b0 = tab[k + 1];
+    const unsigned k = 1u + 5u * tab[0] + 2u * by, v = tab[k], b0 = tab[k + 1];
     const unsigned row0 = tab[1 + 5 * v], nq = tab[2 + 5 * v], len = tab[3 + 5 * v];
     const float* src = st + tab[4 + 5 * v] * slot + carried;
     const auto raw = [&](unsigned t) { return t < 3u ? (len + t >= 3u ? src[(unsigned long long)t * C + c] : 0.0f) : x[(unsigned long long)(row0 + t - 3u) * C + c]; };
@@ -4330,6 +4330,25 @@ extern "C" __global__ void llmx_causal_conv_silu(float* o, const float* x, const
         float* d = st + tab[5 + 5 * v] * slot + carried + c;
         d[0] = keep0, d[C] = keep1, d[2ull * C] = keep2;
     }
+}
+extern "C" __global__ void llmx_causal_conv_silu(float* o, const float* x, const float* w, float* st, const unsigned* tab, unsigned C,
+                                                 unsigned long long slot, unsigned long long carried, unsigned chunk) {
+    causal_conv_silu(o, x, w, st, tab, C, slot, carried, chunk, blockIdx.x, blockIdx.y);
+}
+// mi50-qwen4: a rerun's convs of every state layer in one launch (backend_core.hpp, unordered): job blockIdx.x / per of `jobs`, each
+// a layer's llmx_causal_conv_silu call, its blocks blockIdx.x % per; the same code a layer, so the same bits.
+struct ConvJob {
+    float* o;
+    const float* x;
+    const float* w;
+    float* st;
+    const unsigned* tab;
+    unsigned long long slot, carried;
+    unsigned C, chunk;
+};
+extern "C" __global__ void llmx_causal_conv_silu_jobs(const ConvJob* jobs, unsigned per) {
+    const ConvJob& J = jobs[blockIdx.x / per];
+    causal_conv_silu(J.o, J.x, J.w, J.st, J.tab, J.C, J.slot, J.carried, J.chunk, blockIdx.x % per, blockIdx.y);
 }
 
 // The sum over the eight lanes of a column or of a row, each step adding the same two partials, so every lane gets the same bits; only those eight lanes need run it.
@@ -4485,13 +4504,13 @@ LLMX_DELTA_RULE(llmx_gated_delta_rule_short, 4)
 // (8 parts x 8 column groups = 32 columns, the blocks llmx_gated_delta_rule_short takes): the state moves in 16-byte loads and
 // stores, where a lane of one column moved it 4 bytes at a time (32-byte runs; 30 us a layer's replay on gfx906). A column's
 // arithmetic is the short build's, its rows split over the same 8 parts and summed by the same lanes8, so the same bits.
-extern "C" __global__ void __launch_bounds__(64) llmx_gated_delta_rule_short_v4(float* o, const float* u, const float* alpha, const float* bb, const float* a, const float* dt_bias,
-                                                                               float* st, const unsigned* tab, unsigned C, unsigned k_heads, unsigned v_heads, unsigned k_dim,
-                                                                               unsigned v_dim, unsigned long long slot, unsigned blocks, float scale, float eps) {
+__device__ inline void gated_delta_rule_v4(float* o, const float* u, const float* alpha, const float* bb, const float* a, const float* dt_bias,
+                                           float* st, const unsigned* tab, unsigned C, unsigned k_heads, unsigned v_heads, unsigned k_dim,
+                                           unsigned v_dim, unsigned long long slot, unsigned blocks, float scale, float eps, unsigned wg) {
     constexpr unsigned kTb = 4, kRows = 16, P = 4, kT = 64, kVs = kTb * 32u / kT;
     typedef float v4f __attribute__((ext_vector_type(4)));
     __shared__ float kn[kTb][128], qn[kTb][128], vs[kTb][32], betas[kTb], decays[kTb];
-    const unsigned wg = blockIdx.x, per_view = v_heads * blocks;
+    const unsigned per_view = v_heads * blocks;
     const unsigned v = wg / per_view, rest = wg - v * per_view, j = rest / blocks, blk = rest - j * blocks;
     const unsigned lid = threadIdx.x, part = lid & 7u, cg = lid >> 3u, c = blk * 32u + cg * P;
     const bool col = c < v_dim;
@@ -4614,6 +4633,11 @@ extern "C" __global__ void __launch_bounds__(64) llmx_gated_delta_rule_short_v4(
 #pragma unroll
         for (unsigned ii = 0; ii < kRows; ++ii) *(v4f*)&st[dst + (unsigned long long)(part + 8u * ii) * v_dim] = v4f{s[0][ii], s[1][ii], s[2][ii], s[3][ii]};
     }
+}
+extern "C" __global__ void __launch_bounds__(64) llmx_gated_delta_rule_short_v4(float* o, const float* u, const float* alpha, const float* bb, const float* a, const float* dt_bias,
+                                                                               float* st, const unsigned* tab, unsigned C, unsigned k_heads, unsigned v_heads, unsigned k_dim,
+                                                                               unsigned v_dim, unsigned long long slot, unsigned blocks, float scale, float eps) {
+    gated_delta_rule_v4(o, u, alpha, bb, a, dt_bias, st, tab, C, k_heads, v_heads, k_dim, v_dim, slot, blocks, scale, eps, blockIdx.x);
 }
 
 // The Flash-Next stream ops (backend.hpp), each at its Vulkan kernel's op boundary and in its order, every value a function of its own row.
