@@ -5180,12 +5180,87 @@ constexpr unsigned kStepIn = 2560;
 // mi50-qwen4: gate_up's staged rows (Qwen4-35B-A3B's 2048-wide h), for the K-quants whose superblocks are whole 16-byte words.
 constexpr unsigned kStagedIn = 2048;
 template <typename KT>
+__device__ constexpr bool k45_up() {   // mi50-qwen4: gate_up's rows on k45_row; off: 77-103 us a call against lane_row's 28-34
+#ifdef LLMX_K45
+    return __is_same(KT, rq::Q4_K) || __is_same(KT, rq::Q5_K);
+#else
+    return false;
+#endif
+}
+template <typename KT>
 __device__ constexpr bool staged_up() {
 #ifdef LLMX_STAGED_UP   // off: lane_row on staged rows measured 62-73 us against 28-34 (bank conflicts, spills, occupancy 2)
     return __is_same(KT, rq::Q4_K) || __is_same(KT, rq::Q5_K);
 #else
     return false;
 #endif
+}
+
+// mi50-qwen4: a 2048-wide Q4_K or Q5_K row on a team of 16 lanes, p the lane of the team, against the block-int8 twin in shared
+// memory (xq its codes, xd its scales, x16 the sums of each 16 codes). The row is 72 (Q4_K) or 88 (Q5_K) 16-byte chunks, a
+// superblock 9 or 11 of them: a header (d, dmin, the 12 scale bytes), Q5_K's two high-bit chunks, then 8 chunks of nibbles, chunk m
+// holding values 16 (m % 2) .. + 15 of sub-blocks 2 (m / 2) (low nibbles) and 2 (m / 2) + 1 (high). Lane p loads chunks p, p + 16,
+// ... (a team reads 256 contiguous bytes a load, every load issued first); the header and high-bit chunks go through the team's
+// slots in shared memory, and each nibble chunk is two sub-block halves: 8 integer dots, then
+//   acc += dx_j (d sc_j (q . x) - dmin m_j sum(x)) for its two sub-blocks j, in the lane's chunk order,
+// and the team's 16 sums by an xor tree. A row's sum depends on the row alone.
+template <typename KT>
+__device__ inline float k45_row(const unsigned char* w, unsigned p, const signed char* xq, const float* xd, const int* x16, int4* aux) {
+    constexpr bool Q5 = __is_same(KT, rq::Q5_K);
+    constexpr unsigned A = Q5 ? 3 : 1, S = A + 8, NC = 8 * S, NI = (NC + 15) / 16;
+    const int4* src = (const int4*)w;
+    int4 v[NI];
+#pragma unroll
+    for (unsigned i = 0; i < NI; ++i) {
+        const unsigned c = p + 16 * i;
+        v[i] = src[c < NC ? c : NC - 1];
+    }
+#pragma unroll
+    for (unsigned i = 0; i < NI; ++i) {
+        const unsigned c = p + 16 * i;
+        if (c < NC && c % S < A) aux[(c / S) * A + c % S] = v[i];
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    float acc = 0.0f;
+#pragma unroll
+    for (unsigned i = 0; i < NI; ++i) {
+        const unsigned c = p + 16 * i;
+        if (c >= NC || c % S < A) continue;
+        const unsigned sb = c / S, m = c % S - A, g = m / 2, h = m % 2, j0 = sb * 8 + 2 * g, j1 = j0 + 1;
+        const int4 hd = aux[sb * A];
+        const unsigned char* sc = (const unsigned char*)&hd + 4;
+        const float d = __half2float(__ushort_as_half((unsigned short)(hd.x & 0xffff)));
+        const float dmin = __half2float(__ushort_as_half((unsigned short)((unsigned)hd.x >> 16)));
+        int s0, m0, s1, m1;
+        rq::scale_min_k4((int)(2 * g), sc, s0, m0);
+        rq::scale_min_k4((int)(2 * g + 1), sc, s1, m1);
+        const unsigned q[4] = {(unsigned)v[i].x, (unsigned)v[i].y, (unsigned)v[i].z, (unsigned)v[i].w};
+        unsigned lo[4], hi[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) lo[k] = q[k] & 0x0F0F0F0Fu, hi[k] = (q[k] >> 4) & 0x0F0F0F0Fu;
+        if constexpr (Q5) {
+            const int4 qh4 = aux[sb * A + 1 + h];
+            const unsigned qh[4] = {(unsigned)qh4.x, (unsigned)qh4.y, (unsigned)qh4.z, (unsigned)qh4.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                lo[k] |= ((qh[k] >> (2 * g)) & 0x01010101u) << 4;
+                hi[k] |= ((qh[k] >> (2 * g + 1)) & 0x01010101u) << 4;
+            }
+        }
+        const int4 xa = *(const int4*)(xq + j0 * 32 + 16 * h), xb = *(const int4*)(xq + j1 * 32 + 16 * h);
+        int d0 = 0, d1 = 0;
+        d0 = dot4_i8((int)lo[0], xa.x, d0), d0 = dot4_i8((int)lo[1], xa.y, d0), d0 = dot4_i8((int)lo[2], xa.z, d0), d0 = dot4_i8((int)lo[3], xa.w, d0);
+        d1 = dot4_i8((int)hi[0], xb.x, d1), d1 = dot4_i8((int)hi[1], xb.y, d1), d1 = dot4_i8((int)hi[2], xb.z, d1), d1 = dot4_i8((int)hi[3], xb.w, d1);
+        const float t0 = fmaf(d * (float)s0, (float)d0, -(dmin * (float)m0) * (float)x16[j0 * 2 + h]);
+        const float t1 = fmaf(d * (float)s1, (float)d1, -(dmin * (float)m1) * (float)x16[j1 * 2 + h]);
+        acc = fmaf(xd[j0], t0, acc);
+        acc = fmaf(xd[j1], t1, acc);
+    }
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 64);
+    return acc;
 }
 
 // CN is the chains lane_row holds a lane for the routed cluster, which the host picks the build by (backend_core.hpp step_chains).
@@ -5214,41 +5289,29 @@ __device__ inline void gate_up(const MfGateUp& a, unsigned slice, unsigned y) {
                                    *r.y = v;
                                    sv[lr] = v;
                                });
-    } else if (staged_up<KT>() && nin == kStagedIn) {
-        // mi50-qwen4: the pass's 16 rows (contiguous in their tensor) come in by coalesced 16-byte loads into shared memory, the next
-        // pass's loads in flight while this one computes; lane_row then reads the staged rows, so every product keeps its bits.
-        constexpr unsigned RB = kStagedIn / KT::values * KT::bytes, PI4 = RB, NPT = (PI4 + 255) / 256;   // a pass: 16 rows, RB int4s
-        __shared__ int4 stg[PI4];
-        const unsigned t = threadIdx.x, lane = t % 64, p = lane & 15, wave = t / 64, units = kStagedIn / KT::values * KRaw<KT>::Lane::lanes;
-        int4 buf[NPT];
-        const auto load = [&](unsigned pass) {
-            const unsigned lr0 = pass * 16, o = lr0 < 32 ? c0 + lr0 : ff + c0 + lr0 - 32;
-            const int4* src = (const int4*)row_of(rc, o, RB).w;
-#pragma unroll
-            for (unsigned j = 0; j < NPT; ++j) {
-                const unsigned i = t + 256 * j;
-                if (j + 1 < NPT || i < PI4) buf[j] = src[i < PI4 ? i : 0];
-            }
-        };
-        load(0);
+    } else if (k45_up<KT>() && nin == kStagedIn) {
+        // mi50-qwen4: k45_row, a team of 16 lanes a row, coalesced 16-byte chunk loads.
+        __shared__ int x16[kStagedIn / 16];
+        __shared__ int4 aux[16][8 * 3];
+        const unsigned t = threadIdx.x, lane = t % 64, p = lane & 15, wave = t / 64, team = t / 16;
+        if (t < kStagedIn / 16) {
+            const int4 xv = lq[t];
+            int sum = 0;
+            sum = word_dot(0x01010101, xv.x, sum, (signed char)0), sum = word_dot(0x01010101, xv.y, sum, (signed char)0);
+            sum = word_dot(0x01010101, xv.z, sum, (signed char)0), sum = word_dot(0x01010101, xv.w, sum, (signed char)0);
+            x16[t] = sum;
+        }
+        __syncthreads();
 #pragma unroll
         for (unsigned pass = 0; pass < 16 / W; ++pass) {
-#pragma unroll
-            for (unsigned j = 0; j < NPT; ++j) {
-                const unsigned i = t + 256 * j;
-                if (i < PI4) stg[i] = buf[j];
-            }
-            if (pass + 1 < 16 / W) load(pass + 1);
-            lds_sync();
             const unsigned lr = pass * 4 * W + wave * 4 + lane / 16;
             const unsigned o = lr < 32 ? c0 + lr : ff + c0 + lr - 32;
             const Row r = row_of(rc, o, row_bytes);
-            const float s = lane_row<KT, CN>((const unsigned char*)stg + (wave * 4 + lane / 16) * RB, units, a.rc.c.cluster, p, lq, ld);
+            const float s = k45_row<KT>(r.w, p, (const signed char*)lq, ld, x16, aux[team]);
             if (p == 0) {
                 *r.y = s;
                 sv[lr] = s;
             }
-            lds_sync();
         }
     } else {
         const unsigned lane = threadIdx.x % 64, p = lane & 15, wave = threadIdx.x / 64, units = nin / KT::values * KRaw<KT>::Lane::lanes;

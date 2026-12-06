@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -44,8 +45,18 @@ inline void routed_ops(LayerPlan& layer, const TensorIndex& tensors, uint16_t ga
 }
 
 // A drafter's head, `output` over the `nin`-wide rows `x`: one device's logits and their argmax as the next ids, or on a tensor group the member's vocabulary rows and their candidate, which Model::draft_record sums and picks.
+// mi50-qwen4: on one device a draft reads only the head's first LLMX_DRAFT_VOCAB rows (unset or 0: all of them). A draft is an
+// argmax that verify then checks, and BPE ids run roughly by frequency, so the low ids hold most drafts while the bytes read fall
+// in proportion (the head is 417 MB at Q6_K on Qwen4-35B-A3B, read once a draft step); an id past them is never drafted.
+inline size_t draft_vocab(size_t n) {
+    static const size_t v = [] {
+        const char* e = std::getenv("LLMX_DRAFT_VOCAB");
+        return e ? size_t(std::strtoull(e, nullptr, 10)) : size_t(0);
+    }();
+    return v && v < n ? v : n;
+}
 inline void draft_head(const DraftStep& s, const Weight& output, backend::CSlice x, size_t nin) {
-    const size_t n = output.nout;
+    const size_t n = s.width > 1 ? output.nout : draft_vocab(output.nout);
     s.b.matmul_logits(output.operand(), x, s.logits, nin, n, s.rows, s.runs, s.dtype);
     if (s.width > 1) s.b.argmax_part(s.partial, s.logits, s.rows, n, s.first, s.member, s.width);
     else s.b.argmax_rows(s.next, s.logits, s.rows, n, s.id);
