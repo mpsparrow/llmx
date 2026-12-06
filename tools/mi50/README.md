@@ -54,6 +54,10 @@ MTP drafting on and off, and tool calls through Open WebUI.
   order, so the staging waited for the weights anyway, and the held rows cost occupancy.
 - **Sparse attention: each stream's slots loaded 4 at a time** (same order and bits): 56 -> 88 us at the ceiling (registers, occupancy).
   **The grouped build (`_g4`, 4 heads share K/V) for one row**: 60-88 us. **The merge's max by a wave and its loads 8 splits ahead**: 10.6 us either way.
+- **Device copies on llmx_copy instead of HIP's** (a drafted verify saves ~112 inputs a pass at ~3.4 us each): drafted prose
+  99.1 -> 94.5 tok/s, code unchanged; HIP's copies kept.
+- **The 4096 -> 2048 Q8_0 output rows** (`q8_0_half8_1h4`, 2048 rows, 40 calls a token) run ~560 GB/s against ~770 for the
+  2048-wide rows; a faster order must change the 1-row and the verify builds together (their bits are equal), not tried yet.
 - **GSQ-RCO IQ3_XXS model.** +2% perplexity, 62 vs 65 tok/s in llama.cpp, and llmx faults on the file (upstream's too).
 
 | decode sparse attention on 64-id splits (calls of at most 16 rows; prompts keep 256) | Qwen4's 16 heads x 9 splits were 144 blocks of per-slot load chains: once ~250 tokens are generated (attention reads them all, the prompt through its selection) 56 + 5 us a layer -> 27 + 11 us; tg400 after a 512 prompt 113.8 -> 115.1 tok/s, tg128 -0.3% |
