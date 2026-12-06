@@ -1,5 +1,25 @@
 # llmx - Development Status
 
+## Q8_0 pair rows load their twin once (2026-12-06, branch perf/qwen4-q8-rows-half on main 1b89a616f; lands by fast-forward)
+
+- **Goal:** int8 decode of Qwen4-35B-A3B Q8_0 on two MI50s spent a second memory latency a row trip in `llmx_q8_0_half8_1p` (rows of at most 16 blocks, the 512-wide products): the compiler issued the twin's loads only after the wait on the row's weights, though the twin is the same for every row a lane takes.
+- **Done:** `q8_0_half_pair` (`kernels/int16.gpu`) loads the lane's twin block and its scale once, before the row loop; arithmetic and order are unchanged, so the bits are main's. `llmx-shape-bench --dtype` reaches every product, not only the fused steps (docs/TESTS.md).
+  Compiled code, gfx906, both arms built from detached worktrees at their commits: the dot module's `llmx_q8_0_half8_1p` issues the twin's `global_load_dwordx4` and `global_load_dword` ahead of the row loop and only the weight loads inside it, where main loads the twin after `s_waitcnt vmcnt(0)` of the weights on every row; VGPRs 23 to 21, SGPRs 52, no scratch; the plain module's build 35 to 27 VGPRs; no other kernel's code changes.
+- **Gates at this head** (main `0.2.1+gddcd2ba338ee`, branch `0.2.1+g95c0416bf52b`, both gfx906 ROCm builds from detached worktrees): CTest `backend-rocm`, `-sixteen`, `-queues` and `-scratch` 4/4 on an MI50; greedy ids byte identical to main at f16 and int8 for Qwen3-0.6B Q8_0 and Qwen3-8B Q8_0 on one MI50 and Qwen4-35B-A3B Q8_0 at tensor width 2 on two, two prompts each; suite `dead-code` and `docs` PASS.
+  The shape bench at decode rows 1 does not reach `half8_1p`, since the 512-wide roles are among those it does not cover, so its cells measure only the band: same-binary repeats differ by up to 5% on `moe_step`, and the branch is inside it.
+- **Timing, two MI50s, tensor width 2, Qwen4-35B-A3B Q8_0, `--lookup-storage device`** (`serve` decode tok/s, mean of 3 runs a round, 3 alternating rounds; host load 25 to 31):
+
+  | dtype | main | branch | change |
+  |---|---|---|---|
+  | int8 | 96.69 / 96.33 / 95.79 (96.27) | 103.45 / 103.05 / 100.45 (102.32) | +6.3% |
+  | f16 | 89.09 / 89.41 / 89.00 (89.17) | 89.53 / 89.52 / 89.17 (89.41) | +0.3% |
+
+  Prompt rates are equal, about 1800 tok/s at int8 and 1432 at f16 in both arms. An earlier A/A control build of main measured 96.28 and 96.29 against main's 95.30 and 96.30 in the same run, so the int8 gain is outside the layout band.
+  Qwen3-8B Q8_0 on one MI50, which does not reach the kernel: f16 72.26 against main's 72.26, int8 85.69 against 85.78 tok/s, 3 rounds.
+- **Landed** with the stack whose gates the Q4_K one-column block records (below), by fast-forward onto main 1b89a616f.
+- **Left:** none; it lands by fast-forward. The speed coverage matrix's Q8_0 decode families are rerun at the next table regeneration. No hosted runner has a device, so the MI50 runs above are the hand check.
+- **Gotchas:** the f16 class takes other Q8_0 builds, so its rate does not move; a placement control matters on this kernel, since unrelated code changes moved `half8_1p` by up to 23% in profiles.
+
 ## Landing stack land-20261205b (2026-12-05, 4 commits on main dfbdc10b8, lands by fast-forward)
 
 **What lands.** fix/qwen4-ggml-org-gguf: the loader widens exactly to F32 every BF16 or F16 tensor that a norm or a table role reads (`detail::widened_on_load`, `detail::f32_role_tensors`, [load](src/inference-load.md)), so ggml-org's Qwen4-35B-A3B Q8_0 conversion, which stores `ple_conv1d`, `ssm_conv1d` and norms in 16 bits, loads; main refused it with "incompatible tensor layout blk.1.ple_conv1d.weight". perf/qwen4-serve-prefill: idle host growth outside the scheduler's lock (Idle host growth outside the scheduler's lock, below).
@@ -90,6 +110,26 @@ R9700 pair, Qwen3-8B Q8_0, f16, tg128 / pp512 in tok/s, head against main: one c
 | Flash-Next Q8_0 f16, six cards, layer split | 2253.4 | 2303.3 (+2.25%) | 39.02 | 42.58 (+9.14%) | +4.08% / -13.75% |
 
 Main and head ran twice a cell and the control once, interleaved on the same cards; the two prompt cells below main lie inside their controls' swing, and the six-card Flash-Next cell ran on a loaded host (main's first prompt round and the control's decode spread widely), with the head above main in both rounds. The docs and dead-code components pass on this record's tree; the hosted run is taken at this record head, and the stack lands by fast-forward of main to it.
+## Routed MoE stores and combine (2026-12-05, branch perf/qwen4-moe-down-r on main ddcd2ba33)
+
+**Goal:** Qwen4-MoE prompt passes on ROCm spend less in the routed gate/up stores and the routed down combine.
+**Done:** the routed tile and mid kernels write a routed entry's four adjacent outputs with one 16-byte store when the call has one part, does not add, has a multiple of four outputs and an aligned output (bits unchanged; non-routed kernels identical instructions on gfx906). `llmx_moe_combine4` sums a routed down four outputs a thread with 16-byte loads and stores where widths and alignment allow, `llmx_moe_combine` otherwise, same bits. Tests: `moe_checks::Moe::combine4` (backend-rocm and backend-cuda), `experts_tile` shifted-output bits and a required one-part f16 witness. Measured, Qwen4-35B-A3B Q4_K_M, two MI50s, width 2, int8, lookup on device, bench pp2048 medians: base 9fa14291e 3041.7, A1 3109.9 tok/s (+2.2%, m6, 6 rounds); m9 second round base 3013.8, A1 3091.0 tok/s; A1+A2 vs base: A1+A2 (0b16fa2c9) vs base, m10 on one card pair interleaved K P P K P K: bench pp2048 medians 3042.5 against 3131.8 tok/s (+2.9%); generate prompt tok/s p3 1936.1/1962.3, p15 2999.0/3071.5, p40 2326.5/2324.8, decode unchanged (83.4/83.7, 83.6/83.5, 76.4/76.3); serve with `--host-cache-bytes 0`, means of six rounds, prompt tok/s c1 p1503 1930.7/1967.8, c1 p2048 1991.4/2037.8, c4 p1503 765.6/809.9, c4 p2048 794.5/843.3, decode c1 83.1/82.7 and 76.0/76.6, c4 25.4/25.0 and 24.4/23.9 (medians 24.9/24.9 and 23.9/23.9); logits p3/p15/p40 identical to base (md5 55e52ebd, faff99e9, 73e3d064) and generated text identical on all three.
+**Done (stream narrow):** Q4_K and Q6_K run their 8-bit routed groups of 9 to 16 entries inside the 8-row stream launch, each group in the build of its range (`TwinKernels::stream_narrow`, `kStreamNarrow`), so `llmx_<type>_routed_stream16_8` is not launched for them; other types keep the separate launch. Bits unchanged; the stream kernels of the `int16dot` module are the same instructions as the research arm on gfx906. Test: `moe_checks` requires Q4_K/Q6_K int8 groups to take `routed_stream8` and no `routed_stream16_8`. Measured (research arm on 9fa14291e, Qwen4-35B-A3B Q4_K_M int8 tw2 2 MI50): bench pp1660 and pp2048 +2.6 to 2.8%, logits md5 unchanged.
+**Checked at the head (2026-12-06):** rebased onto ddcd2ba33 with no code conflict (the delta from d7ce56a24 is Vulkan hold code and docs, outside the ROCm build); CTest `backend-rocm` passes on the head build (`llmx 0.2.1+g446660718426`, same source); suite `docs` and `dead-code` pass on the rebased tree. Generated ids, Qwen4-35B-A3B Q4_K_M, two MI50s, width 2, int8, lookup on device, temperature 0, 64 tokens, prompts p15, p40 and p3: main d7ce56a24 and the head are equal on all three (md5 434e6db5, 3ee4c822, 3f3bbc80).
+Timing, same model and placement, three rotated rounds per arm on one card pair and timing cores, host load 49 to 81 throughout (contention monitor kept); bench in tok/s, serve with `--host-cache-bytes 0` on p2048 (prompt and decode tok/s, c4 aggregate tok/s):
+
+| cell | main d7ce56a24 r0 / r1 / r2 | head r0 / r1 / r2 | medians |
+|---|---|---|---|
+| bench pp512 | 1887.1 / 1888.8 / 1204.9 | 1968.3 / 1945.4 / 1973.6 | 1887.1 -> 1968.3 (+4.3%) |
+| bench pp2048 | 2417.4 / 2414.8 / 2414.9 | 2471.3 / 2460.5 / 2471.9 | 2414.9 -> 2471.3 (+2.3%) |
+| serve c1 prompt | 1669 / 1669 / 1669 | 1715 / 1715 / 1715 | +2.8% |
+| serve c1 decode | 80.48 / 80.79 / 78.59 | 80.56 / 79.95 / 80.64 | equal |
+| serve c4 aggregate | 17.25 / 17.30 / 17.33 | 17.83 / 17.95 / 17.89 | +3.4% |
+
+Main's r2 pp512 holds one 973 tok/s slice under load 80; it is kept, and the median does not use it. The head is slower in no cell, and the branch lands by fast-forward.
+**Landed** with the stack whose gates the Q4_K one-column block records (below), by fast-forward onto main 1b89a616f.
+**Left:** CUDA was compiled only (`llmx-backend-cuda-test` at 9aa39ffcd, rc 0), not run; the f16 witness ran 20 of 20 calls at 9aa39ffcd on one MI50.
+**Gotchas:** stacks with the group-layout change D2 by +0.3% (A1 3090.7, D2+A1 3100.1 tok/s); the CUDA int8 tile runs `k_mma`, which has no 16-byte store, so the witness counts the f16 class.
 
 ## Landing qwen4-mtp (2026-12-04, 2 commits on main fe0fa19cc, lands by fast-forward)
 
@@ -103,6 +143,89 @@ CUDA build and its CTest 4/4 (`gpu-core`, `gpu-port`, `cuda-sass`, `cuda-driver`
 Timing, Qwen4-35B-A3B Q4_K_M over two MI50s with ROCm, tg128: 69.98 tok/s against main's 70.16 at depth 0 (-0.26%, inside the spread) and 63.24 against 63.33 at depth 16384; the `kv_index_scores` profile is equal.
 **At this head.** The rebase onto fe0fa19cc had no conflict; main's delta is the chat renderer's `sort` filter, docs and the docs check, none an input of the checks above, so they carry forward. ROCm and Vulkan builds of the rebased code commit, full CTest on one MI50: ROCm 107/107 (one skip, `server-resume-device`), Vulkan 123/123; suite `docs` and `dead-code`: PASS.
 An earlier ROCm run of the code commit on another MI50 failed 16 Q8_0 decode bit-identity checks in `backend-rocm`; this head passes them on this card, as does main's, so the failure is taken as specific to that card.
+## Qwen4 decode fusions on ROCm (2026-12-06, branch perf/qwen4-mega-main on main ddcd2ba33; lands as two commits, the failing test and then the change, by fast-forward)
+
+- **Goal:** Qwen4-35B-A3B Q4_K_M decode on two MI50s at tensor width 2 and int8 spent its step in the chain of ops around the hyper-connection mix and the shared expert; fuse them as the research line measured (generate 112.9 against main's 83.6 tok/s, ids identical).
+- **Done:** a generated row's `inject_streams` joins the next Q4_K `hyper_mix` as one `llmx_hc_join_q4_k` launch; `llmx_hc_mix_q4_k` builds take the Q4_K mix alone; the fused `moe_step` runs a typed Q4_K, Q5_K or Q6_K shared expert at int8, and `llmx_moe_step_down1` sums the down of 256-wide experts. `shape-bench` takes `--dtype`. `backend-rocm` checks both (`hc_join_bits`, `moe_step_bits`); the test commit fails on main's code (`twins`, the moe_step K-shared cases).
+- **Compiled code (gfx906, main against branch):** 41 new kernels (the hc_mix, hc_join, down1 and K16 moe_step builds); real differences in every `moe_step` type, the plain `llmx_q4_k_rows8/16` and `q4_k_routed` kernels (the lane functions are templated on the twin type), `hc_entry8` and the `hc_mix` kernel arguments; the `hc_mix_fused` simplification is identical to the research form in all 1956 kernels.
+- **Gates** (branch `0.2.1+g5a5a5346b372`, main `0.2.1+gd7ce56a244d9`, both built the same way; the rebase onto ddcd2ba33 had no conflict, and main's delta is Vulkan hold code, no input of these checks; the head's later edits are two comments and these docs):
+  `llmx-backend-rocm-test` full on one MI50 passes on main and branch on the same card, and `sixteen` passes. A first branch run on that card failed two checks of the plain `llmx_attention_gated256` kernel at an f16 cache with history 16384 (1.67e-05 against the CPU, the shared row 1.44e-08); that kernel is untouched and identical in compiled code to main, and the rerun of both arms passed it at 7.3e-09, so it is recorded as a deviation that did not repeat.
+  Greedy ids byte identical to main: Qwen4-35B-A3B Q4_K_M on two cards, three real prompts of 215 to 269 tokens at n 256 and short and long chat prompts; Qwen3.6-35B-A3B Q4_K_M on two cards and Qwen3.5-9B Q4_K_M on one, at int8.
+  Suite `docs` and `dead-code`: PASS at the rebased head.
+- **Timing, Qwen4-35B-A3B Q4_K_M, two MI50s, tensor width 2, int8** (tok/s, interleaved arms on timing cores, host load average 46 to 49 in every arm):
+
+  | Cell | main | branch |
+  |---|---|---|
+  | bench tg96, per round | 88.20, 75.51 | 123.89, 121.56, 116.70 |
+  | generate tg, 3 prompts x 2 rounds, mean | 84.0 | 114.5 (+36%) |
+  | serve short c1 / c4, aggregate, 2 rounds | 78.6 / 178.0 | 104.2 / 198.7 |
+  | serve long c1 / c4, aggregate, 5 rounds | 63.0 / 103.7 | 78.0 / 112.2 |
+  | serve p2048 c1 / c4, aggregate, 3 rounds | 54.7 / 83.8 | 65.8 / 90.6 (+8%) |
+  | serve p2048 c4, per request, 3 rounds | 36.3 | 40.7 |
+
+  Other models, tg128 per round: Qwen3.6-35B-A3B Q4_K_M on two cards, main 117.7, 115.7, 118.1, branch 133.4, 133.6, 133.0 (+13%); Qwen3.5-9B Q4_K_M on one card, main 101.16, 101.11, 101.01, 101.07, branch 101.26, 101.34, 101.27, 100.72 (equal, pp512 equal at 1406 to 1413), after a first 3-round take whose branch rounds 96.8 and 64.2 were single-round dips matched by 100.8.
+- **At this head (landing record).** Head 1a2429ce1 on main ddcd2ba33, gfx906-only ROCm builds of both arms the same way (head `llmx 0.2.1+g1a2429ce17de`, sha256 63b46613; main `llmx 0.2.1+gddcd2ba338ee`, sha256 adaea33a); this record changes docs/STATUS.md only.
+  ROCm CTest 107/107 on an MI50 (`rocm-isa` lists its gfx942 and gfx1151 skips, which a gfx906-only build does not hold); CPU CTest 94/94 and the CPU suite 55 PASS, 0 FAIL; CUDA build and CTest 4/4 (`cuda-sass` included).
+  Greedy ids byte identical to main: Qwen4-35B-A3B Q4_K_M on two cards at tensor width 2, int8 with 2048 and 16384-token prompts and f16 with 2048; Qwen3.6-35B-A3B Q4_K_M at width 2, int8; Qwen3-0.6B Q8_0 and Qwen3.5-9B Q4_K_M on one card at f16 and int8; Qwen3-0.6B Q8_0 on the CPU at f32 and the default dtype.
+  Suite on `rocm:0`, at `--dtype int8` and at tensor width 2: every component passes but the two vision components, which skip because their mmproj files are not on that machine, and at int8 `q3-k` (Q3_K dense-untied HF logit 0.08058456), `low-bits` and `nvfp4` (no int8 bound in the test's table); main's binary on the same card with the same tests fails those three identically and gives the same two skips, so none is caused by this branch.
+  The hosted run of 1a2429ce1 passed all its jobs; this record's delta to it is docs/STATUS.md only.
+- **Landing timing** (generate of 256 tokens at `--temp 0`, two MI50s, ROCm, tensor width 2, `--dtype int8`, Qwen4 lookup rows on the device and the model's page cache dropped; arms interleaved on the same cards and timing cores, main twice, head twice, one main control; tok/s):
+
+  | cell | main 1 / 2 | head 1 / 2 | control | head - main |
+  |---|---|---|---|---|
+  | Qwen4-35B-A3B Q4_K_M, 269-token prompt, tg | 83.08 / 82.67 | 113.29 / 112.96 | 82.91 | +36.4% / +36.6% |
+  | Qwen4-35B-A3B Q4_K_M, 1499-token prompt, tg | 82.36 / 82.70 | 112.40 / 112.55 | 82.26 | +36.5% / +36.1% |
+  | Qwen3.6-35B-A3B Q4_K_M, 269-token prompt, tg | 143.04 / 143.07 | 175.45 / 175.22 | 143.33 | +22.7% / +22.5% |
+
+  Prompt speed is equal in every cell (1400 to 1407, 2409 to 2412 and 1920 to 1927 tok/s), and the control lies within 0.21% of main.
+  The ids of every arm match main's but the head's first Qwen3.6 round, which took another token at position 60 of 256 and rejoined; eight more head rounds on another pair of cards and three main rounds all gave main's ids, so it is recorded as a deviation that did not repeat.
+  No real loss; the branch lands by fast-forward.
+- **Left:** none on the branch. At f16 both new fused paths are gated off and the class keeps main's ops, byte identical by construction: through the K16 builds Qwen4-35B-A3B Q4_K_M f16 logits on two cards differed from main's by up to 5.6e-4 (top-20, 15-token prompt, ranking identical) while generate and a 2154-token prompt matched. Follow-up: make the K16 builds match the chain bit for bit, or record them against HF with a calibrated budget, before a call takes them. No hosted runner has an MI50, so the backend-rocm runs above are the hand check. Follow-ups: the multi-row `llmx_hc_mix8_q4_k` runs its columns serially, and a form that spreads (row, column) pairs over idle half waves is under test; the Q8_0 inject branch rebases over this one.
+- **Gotchas:** `hc_join_q4_k` runs only at one row; at 2 to 8 rows the pending inject is issued alone before `llmx_hc_mix8_q4_k`.
+## Q4_K one-column int8 rows read in place on small calls (2026-12-06, branch perf/qwen4-q4k-rows-cf on main ddcd2ba33; lands as one commit by fast-forward)
+
+- **Goal:** faster int8 decode of Q4_K weights on gfx906, where the one-column 8-bit rows of small calls spend their time staging a row copy that a lane could read from the stored blocks itself.
+- **Done:** `llmx_q4_k_place8_1` (kernels/int16.gpu, `k45_rows1`) reads the stored 144-byte blocks in place, each 64-thread quarter of a block the chunk of every block that quarter owns, and takes a one-column 8-bit Q4_K call of at most 12288 x 4096 weights (`gpu_shape::place_rows`, `kPlaceValues`); wider calls keep `llmx_q4_k_rows8_1` on k_rows, which was faster at 24576 x 4096. A lane walks the chain k_rows gives it and the sums fold by k_rows' tree, so a row keeps its bits.
+  `tests/twin_checks.hpp` adds an edge check to twin_types' per-type loop: a Q4_K int8 one-column call of nin 4096 at 12288 rows runs the place build alone and at 12289 rows the k_rows build alone, and the first 12288 outputs are bit-equal; the existing twin bit checks cover both builds at every other shape. `tests/cuda_sass.py` lists the place build among the DP4A kernels. docs/src/backends-gpu.md describes the build and the shape rule.
+- **Gates** (ROCm builds of main ddcd2ba33, `llmx 0.2.1+gddcd2ba338ee`, and of the branch, `llmx 0.2.1+gc891b6db0bbf`, made the same way from worktrees at their commits; MI50s):
+  Greedy ids, 3 prompts of 128 tokens each, identical to main: Qwen3.5-9B Q4_K_M on one card, int8 (all md5 c4cc0193), and Qwen4-35B-A3B Q4_K_M on two cards at tensor width 2, int8, lookup rows on the device (all md5 c3845349).
+  CTest `backend-rocm` (with the new edge check) and `cache-scenario-production` pass on both builds. Suite `docs` and `dead-code` pass at this head.
+  CUDA build for sm 70, 75, 80, 86, 89, 90, 100 and 120: `tests/cuda_sass.py` 100 pass, 0 fail, the int8 rows sum with IDP.4A on every arch, the place build included.
+  Compiled code, instructions of the hot kernel: `llmx_q4_k_rows8_1` is unchanged against main on gfx906 and gfx942 (plain and dot) and gfx1151 (plain). `llmx_q4_k_place8_1` against main's `llmx_q4_k_rows8_1`: gfx906 dot 422 vs 690, gfx906 plain 606 vs 843, gfx942 dot 405 vs 670, gfx942 plain 583 vs 829, gfx1151 plain 620 vs 903; on gfx906 dot main's loop has 24 dot and 6 x4 loads, the place loops 16 and 32 dot with 4 and 8 x4 and 2 x2 loads, 3 to 5 LDS operations and 2 DPP moves. gfx1151 has no dot build, as on main.
+- **Timing** (decode tg of 128 tokens through the server, tok/s, mean of 3 a round, 4 alternating rounds a model, host load 30 to 38):
+
+  | Model, cards | main r1 / r2 / r3 / r4 | branch r1 / r2 / r3 / r4 | branch vs main |
+  |---|---|---|---|
+  | Qwen3.5-9B Q4_K_M int8, 1 card | 100.06 / 99.83 / 100.02 / 99.97 | 100.99 / 100.95 / 100.94 / 100.79 | +0.9% |
+  | Qwen4-35B-A3B Q4_K_M int8, tensor width 2 | 84.01 / 82.79 / 84.30 / 84.61 | 88.68 / 88.96 / 89.10 / 89.13 | +5.9% |
+
+  Every branch round is above every main round in both models; prompt rates in the same runs are level (9B pp 1238 to 1248 in both arms).
+- **Landing gates, stack land-20261206** (this commit with the Q8_0 pair rows and routed MoE stores blocks above, four commits on main 1b89a616f; gfx906-only ROCm and CPU builds of head `llmx 0.2.1+gcf42b507b394` and main `llmx 0.2.1+g1b89a616f702`, made the same way from detached worktrees at their commits; the folded head differs from the tested cf42b507b only in CHANGELOG.md and docs/STATUS.md):
+  CTest passes: ROCm 107/107 on an MI50 (`rocm-isa` lists its gfx942 and gfx1151 skips, which a gfx906-only build does not hold), CPU 94/94, and the card-free CUDA CTest 4/4 with `cuda-sass`. The CPU suite, `docs` and `dead-code` pass.
+  Suite on `rocm:0`: 55 PASS, at `--dtype int8` 49 PASS and at tensor width 2 40 PASS; the two vision components skip because their mmproj files are not on that machine, and at int8 `q3-k`, `low-bits` and `nvfp4` fail as on main. One int8 `deepseek4` server check failed once; reruns on one card passed twice on the head and twice on main.
+  Greedy ids and logits identical to main on every line: Qwen3-0.6B Q8_0 and Qwen3-8B Q8_0 at f16 and int8 and Qwen3.5-9B Q4_K_M at int8 on one MI50, with 2048 and 16384-token prompts; on two MI50s at tensor width 2, Qwen4-35B-A3B Q4_K_M and Q8_0 at int8 with 2048 and 16384-token prompts, Qwen4-35B-A3B Q4_K_M at f16 and Qwen3.6-35B-A3B Q4_K_M at int8.
+  gfx906 code objects differ from main's only in the kernels this stack changes: `llmx_q8_0_half8_1p`, the routed tile and mid kernels, the Q4_K routed stream build of `stream_narrow`, and the new `llmx_moe_combine4` and `llmx_q4_k_place8_1`.
+  The hosted run 47629343834 of cf42b507b passed all its jobs.
+  Timing at the stack head: Qwen4-35B-A3B at tensor width 2 over two MI50s, int8, ROCm, `generate` on a 269-token and a 1499-token prompt, tok/s per round, main 1b89a616f against head cf42b507b, the control a second run of main's binary, the arms alternating within each round.
+
+  | Model, prompt | | main 1b89a616f | head | control (main) | head - main, per round | control - main |
+  |---|---|---|---|---|---|---|
+  | Qwen4-35B-A3B Q4_K_M, 269-token prompt | pp | 1384.27 / 1398.33 | 1446.26 / 1462.09 | 1398.44 | +4.48% / +4.56% | +1.02% |
+  | Qwen4-35B-A3B Q4_K_M, 269-token prompt | tg | 113.52 / 113.95 | 114.37 / 113.82 | 113.35 | +0.75% / -0.11% | -0.15% |
+  | Qwen4-35B-A3B Q4_K_M, 1499-token prompt | pp | 2393.60 / 2395.44 | 2447.34 / 2444.91 | 2390.52 | +2.25% / +2.07% | -0.13% |
+  | Qwen4-35B-A3B Q4_K_M, 1499-token prompt | tg | 111.61 / 112.43 | 113.97 / 114.75 | 113.02 | +2.11% / +2.06% | +1.26% |
+  | Qwen4-35B-A3B Q8_0, 269-token prompt | pp | 1585.96 / 1578.23 / 1593.52 / 1595.97 | 1586.89 / 1587.54 / 1580.88 / 1597.79 | 1584.63 / 1585.59 | +0.06% / +0.59% / -0.79% / +0.11% | -0.08% / +0.47% |
+  | Qwen4-35B-A3B Q8_0, 269-token prompt | tg | 107.45 / 106.80 / 107.89 / 107.89 | 107.10 / 106.42 / 102.62 / 107.54 | 107.71 / 107.22 | -0.33% / -0.36% / -4.88% / -0.32% | +0.24% / +0.39% |
+  | Qwen4-35B-A3B Q8_0, 1499-token prompt | pp | 2527.69 / 2526.16 | 2526.58 / 2532.56 | 2528.93 | -0.04% / +0.25% | +0.05% |
+  | Qwen4-35B-A3B Q8_0, 1499-token prompt | tg | 107.67 / 95.79 | 102.02 / 106.90 | 106.85 | -5.25% / +11.60% | -0.76% |
+
+  Q4_K_M prompts read 2 to 4.5% faster, and its decode is level on the 269-token prompt and 2.1% faster on the 1499-token prompt; Q8_0 prompts are level.
+  Q8_0 decode on the 269-token prompt measured -0.33/-0.36/-4.88/-0.32% against main, with the control at +0.24/+0.39% (and -0.62% from main's rounds 3 and 4 to the control's second round): the -4.88% round is one outlier and round 4 lies inside the main-to-control spread, so by the rule it is not a loss, and the remaining 0.3% lies within the code-layout band (AGENTS.md, Principles) and is outweighed by the Q4_K_M gains, reported together here.
+  Q8_0 decode on the 1499-token prompt measured -5.25/+11.60%, not below the band in both rounds, so not a loss.
+  No real loss; the stack lands by fast-forward. The folded head differs from cf42b507b, which the gates and hosted run 47629343834 tested, only in CHANGELOG.md, docs/STATUS.md and commit messages, and the `docs` and `dead-code` components pass on the folded head.
+- **Left:** The DEVICE-TUNING coverage table for the Q4_K one-column int8 family is regenerated with the next coverage-matrix run; the `docs` check names it as a regeneration, not a finding.
+- **Gotchas:** the 12288 x 4096 bound is gfx906's crossover; other targets take the same rule until they are timed.
+
 ## Two-card Vulkan hold read by a volatile load (2026-12-05, branch fix/vulkan-hold-plain-load on main d7ce56a24; lands as two commits, the failing test and then the fix, by fast-forward)
 
 - **Goal:** on two R9700 cards under the AMD Windows driver the hold's atomic poll missed the host's release, setup refused the hold and decode ran at the idle clock (8B Q4_K_M 80.7 tok/s on two cards against 108 on one).

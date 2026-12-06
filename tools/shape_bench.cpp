@@ -1,5 +1,5 @@
 // Times each op a model's pass issues at the model's real shapes on synthetic full-size weights, from the GGUF header alone, so kernel work can start on a model no card can run (docs/DEVICE-TUNING.md, Microbenchmark translation).
-// Usage: llmx-shape-bench MODEL.gguf [--device D] [--rows T] [--context L] [--iters N] [--ring-mb M] [--type NAME] [--extent E] [--untimed]; a line a cell: calls a pass, device and wall us a call, and their products a pass.
+// Usage: llmx-shape-bench MODEL.gguf [--device D] [--rows T] [--context L] [--iters N] [--ring-mb M] [--type NAME] [--extent E] [--dtype f16|int8] [--untimed]; a line a cell: calls a pass, device and wall us a call, and their products a pass.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -36,6 +36,7 @@ struct Options {
     int type = -1;   // --type: the storage type every weight the file does not keep in F32 takes, where its rows are whole blocks of it
     // --extent: the run's extent; 0 takes 1 up to 16 rows, as generated rows and verified drafts run, and context + rows past that, as a prompt slice does.
     size_t extent = 0;
+    backend::Dtype dtype = backend::Dtype::f16;   // --dtype: the activations every product takes, as the model's --dtype gives them
 
 };
 
@@ -104,6 +105,11 @@ int main(int argc, char** argv) {
         else if (a == "--ring-mb") o.ring_mb = std::stoul(next());
         else if (a == "--extent") o.extent = std::stoul(next());
         else if (a == "--untimed") o.timed = false;
+        else if (a == "--dtype") {
+            const std::string name = next();
+            if (name == "int8") o.dtype = backend::Dtype::int8;
+            else if (name != "f16") throw std::runtime_error("--dtype: f16 or int8");
+        }
         else if (a == "--type") {
             const std::string name = next();
             for (uint32_t id = 0; id < 64 && o.type < 0; ++id)
@@ -112,12 +118,12 @@ int main(int argc, char** argv) {
         }
         else if (o.model.empty() && a[0] != '-') o.model = a;
         else {
-            std::fprintf(stderr, "usage: llmx-shape-bench MODEL.gguf [--device D] [--rows T] [--context L] [--iters N] [--ring-mb M] [--type NAME] [--extent E] [--untimed]\n");
+            std::fprintf(stderr, "usage: llmx-shape-bench MODEL.gguf [--device D] [--rows T] [--context L] [--iters N] [--ring-mb M] [--type NAME] [--extent E] [--dtype f16|int8] [--untimed]\n");
             return 2;
         }
     }
     if (o.model.empty() || !o.rows || !o.iters) {
-        std::fprintf(stderr, "usage: llmx-shape-bench MODEL.gguf [--device D] [--rows T] [--context L] [--iters N] [--ring-mb M] [--type NAME] [--extent E] [--untimed]\n");
+        std::fprintf(stderr, "usage: llmx-shape-bench MODEL.gguf [--device D] [--rows T] [--context L] [--iters N] [--ring-mb M] [--type NAME] [--extent E] [--dtype f16|int8] [--untimed]\n");
         return 2;
     }
     try {
@@ -273,7 +279,7 @@ int main(int argc, char** argv) {
             const size_t copies = copies_for(weight_bytes(s));
             Copies w = upload(s, copies, seed++);
             cells.push_back({role + " " + dims(s), n, (double)weight_bytes(s), copies,
-                             [&, s, w, in](size_t i) { b.matmul_add(weight_of(s, w, i), slot(in), {xa.get(), 0}, s.nin, s.nout, T, runs); }});
+                             [&, s, w, in](size_t i) { b.matmul_add(weight_of(s, w, i), slot(in), {xa.get(), 0}, s.nin, s.nout, T, runs, o.dtype); }});
         };
         for (const auto& [l, n] : groups) {
             // Attention layers: grouped q/k/v, then q/k norm, RoPE, the KV write and attention, plain or with qwen35's output gate, then the output product joining the residual.
@@ -284,7 +290,7 @@ int main(int argc, char** argv) {
                 Copies wq = upload(q, copies, seed++), wk = upload(k, copies, seed++), wv = upload(v, copies, seed++);
                 cells.push_back({"qkv " + std::to_string(q.nout) + "+" + std::to_string(k.nout) + "+" + std::to_string(v.nout) + "x" + std::to_string(E) + " t" + std::to_string(q.type), n,
                                  (double)one, copies, [&, q, k, v, wq, wk, wv](size_t i) {
-                    b.matmul_group({proj(q, wq, i, slot(2)), proj(k, wk, i, slot(3)), proj(v, wv, i, slot(4))}, input(i), E, T, runs);
+                    b.matmul_group({proj(q, wq, i, slot(2)), proj(k, wk, i, slot(3)), proj(v, wv, i, slot(4))}, input(i), E, T, runs, o.dtype);
                 }});
                 if (gated) {
                     cells.push_back({"gated_attention_layer L=" + std::to_string(ctx), n, 0, 1, [&](size_t i) {
@@ -312,7 +318,7 @@ int main(int argc, char** argv) {
                     const backend::Slice alpha = slot(5), beta{alpha.buffer, alpha.offset + T * ss.v_heads};
                     const backend::DeltaStep d{proj(qkv, wqkv, i, slot(2)), proj(z, wz, i, slot(4)), proj(al, wal, i, alpha), proj(be, wbe, i, beta),
                                                {conv_w.get(), 0}, {a_w.get(), 0}, {a_w.get(), 0}, nw, slot(3), slot(6), 1e-6f, backend::NormGate::silu};
-                    b.delta_step(d, input(i), E, T, i % state_layers, &sview, 1, runs, backend::Dtype::f16);
+                    b.delta_step(d, input(i), E, T, i % state_layers, &sview, 1, runs, o.dtype);
                 }});
                 join_cell(l, n, "ssm_out", 6);
             }
@@ -322,7 +328,7 @@ int main(int argc, char** argv) {
                 const size_t one = weight_bytes(g) + weight_bytes(u), copies = copies_for(one);
                 Copies wg = upload(g, copies, seed++), wu = upload(u, copies, seed++);
                 cells.push_back({"glu " + dims(g), n, (double)one, copies, [&, g, u, wg, wu](size_t i) {
-                    b.glu_products(proj(g, wg, i, slot(6)), proj(u, wu, i, slot(7)), slot(8), {}, input(i), g.nin, T, runs, backend::Dtype::f16);
+                    b.glu_products(proj(g, wg, i, slot(6)), proj(u, wu, i, slot(7)), slot(8), {}, input(i), g.nin, T, runs, o.dtype);
                 }});
                 join_cell(l, n, "ffn_down", 8);
             }
@@ -353,7 +359,7 @@ int main(int argc, char** argv) {
                 cells.push_back({name, n, read, wr->size(), [&, r, g, u, d, wr, wg, wu, wd, shared](size_t i) {
                     const backend::MoeStep st{proj(r, wr, i, slot(9)), k_used, backend::RouteRule::softmax(true), slot(10), slot(11), proj(g, wg, 0, slot(6)),
                                               proj(u, wu, 0, slot(7)), weight_of(d, wd, 0), slot(8), shared, nullptr, &moe_scratch, {}};
-                    b.moe_step(st, input(i), {xa.get(), 0}, E, T, runs, backend::Dtype::f16);
+                    b.moe_step(st, input(i), {xa.get(), 0}, E, T, runs, o.dtype);
                 }});
             }
         }
@@ -366,7 +372,7 @@ int main(int argc, char** argv) {
             const backend::RowRun one_row{1, 1};
             logits = b.alloc(head.nout * 4);
             cells.push_back({"head " + dims(head), 1, (double)weight_bytes(head), copies, [&, w, one_row](size_t i) {
-                b.matmul_logits(weight_of(head, w, i), slot(1), {logits.get(), 0}, head.nin, head.nout, 1, {&one_row, 1});
+                b.matmul_logits(weight_of(head, w, i), slot(1), {logits.get(), 0}, head.nin, head.nout, 1, {&one_row, 1}, o.dtype);
             }});
         }
 
@@ -380,8 +386,8 @@ int main(int argc, char** argv) {
             for (const auto& [r, s] : l)
                 if (std::find_if(std::begin(covered), std::end(covered), [&](const char* c) { return r == c; }) == std::end(covered)) left[r] += n;
 
-        std::printf("model %s arch %s layers %zu in %zu groups, device %s, rows %zu, extent %zu, context %zu, %zu iterations, ring %zu MB, %s\n", o.model.c_str(), arch.c_str(), n_layer,
-                    groups.size(), b.identity().c_str(), T, run.extent, ctx, o.iters, o.ring_mb, o.timed ? "kernel timestamps" : "untimed");
+        std::printf("model %s arch %s layers %zu in %zu groups, device %s, rows %zu, extent %zu, context %zu, dtype %s, %zu iterations, ring %zu MB, %s\n", o.model.c_str(), arch.c_str(), n_layer,
+                    groups.size(), b.identity().c_str(), T, run.extent, ctx, backend::dtype_name(o.dtype), o.iters, o.ring_mb, o.timed ? "kernel timestamps" : "untimed");
         if (!left.empty()) {
             std::printf("not covered:");
             for (const auto& [r, n] : left) std::printf(" %s(%zu)", r.c_str(), n);
