@@ -2,7 +2,7 @@
 // rows x 2048, Q4_K or Q5_K, against one block-int8 twin. A block is an expert's 32-output slice: 32 gate and 32 up rows, as
 // int16.gpu's gate_up lays them; TL lanes a row, 256 / TL rows a pass; PF: the next pass's loads in flight while this one computes.
 #include "backends/gpu/kernels/port.h"
-#include "backends/gpu/kernels/mi50_k45.h"
+#include "mi50_k45.h"
 
 template <bool Q5, unsigned TL, bool PF>
 __device__ __attribute__((always_inline)) inline void moe_up(const unsigned char* gate, const unsigned char* up, const signed char* xqg, const float* xdg, float* y, unsigned ff) {

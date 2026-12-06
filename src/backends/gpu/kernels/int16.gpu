@@ -5,7 +5,6 @@
 #include "backends/gpu/kernels/shapes.h"
 #include "backends/gpu/kernels/group.h"
 #include "backends/gpu/kernels/rows.h"
-#include "backends/gpu/kernels/mi50_k45.h"
 
 namespace {
 
@@ -2926,6 +2925,10 @@ __device__ void k_rows(const RowCall& rc, const QT* q, const float* dx, unsigned
     }
 }
 
+#if GPU_DOT4 && GPU_WAVE == 64
+#include "backends/gpu/kernels/mi50_q6head.h"
+#endif
+
 // Q4_K's in-place one-column 8-bit row build (llmx_q4_k_place8_1): k_rows' chains read in place from the stored 144-byte blocks, one row a lane set, a block's four 64-thread quarters each one chunk c of every block.
 // Thread (c, lane) walks chain 8 kq + 2 c + h of row lane / (2 NQ) in k_rows' order and the sums fold by k_rows' tree, kq by lane exchanges, c across quarters in LDS, h last, so each row keeps k_rows' bits.
 template <typename KT>
@@ -4192,6 +4195,14 @@ extern "C" __global__ void __launch_bounds__(kStreamLanes) llmx_q8_0_routed_stre
     extern "C" __global__ void __launch_bounds__(kThreads) name(RowCall c, const QT* q, const float* dx, unsigned long long nin, int ncols, int add) { \
         k_rows<KT, C, QT, 2, G, Cols, L>(c, q, dx, nin, ncols, add);                                                                                     \
     }
+#if GPU_DOT4 && GPU_WAVE == 64
+// mi50-qwen4: Q6_K's 8-bit rows at a 2048-value width, 1, 2 or 4 columns, four rows a wave (mi50_q6head.h; backend_core.hpp, rows_launch).
+#define LLMX_Q6HEAD(name, C) \
+    extern "C" __global__ void __launch_bounds__(kThreads) name(RowCall c, const signed char* q, const float* dx, unsigned long long nin, int ncols, int add) { q6k_head<C, 4, 0>(c, q, dx, nin, ncols, add); }
+LLMX_Q6HEAD(llmx_q6_k_head1, 1)
+LLMX_Q6HEAD(llmx_q6_k_head2, 2)
+LLMX_Q6HEAD(llmx_q6_k_head4, 4)
+#endif
 // Q6_K's int8 tiles keep one block an SM, since 128 registers spill the 64-output build on sm_90 and the tall one on sm_86.
 template <typename KT> constexpr int tile8_blocks() { return 2; }
 template <> constexpr int tile8_blocks<rq::Q6_K>() { return 1; }
@@ -5617,155 +5628,6 @@ __device__ inline void shared_gate_up(const MfShared& a, unsigned slice, unsigne
 
 // The widest h gate_up stages in shared memory (backend_core.hpp kStepIn).
 constexpr unsigned kStepIn = 2560;
-// mi50-qwen4: gate_up's staged rows (Qwen4-35B-A3B's 2048-wide h), for the K-quants whose superblocks are whole 16-byte words.
-constexpr unsigned kStagedIn = 2048;
-template <typename KT>
-__device__ constexpr bool k45_up() {   // mi50-qwen4: gate_up's rows on k45_row; off: 77-103 us a call against lane_row's 28-34
-#ifdef LLMX_K45
-    return __is_same(KT, rq::Q4_K) || __is_same(KT, rq::Q5_K);
-#else
-    return false;
-#endif
-}
-template <typename KT>
-__device__ constexpr bool staged_up() {
-#ifdef LLMX_STAGED_UP   // off: lane_row on staged rows measured 62-73 us against 28-34 (bank conflicts, spills, occupancy 2)
-    return __is_same(KT, rq::Q4_K) || __is_same(KT, rq::Q5_K);
-#else
-    return false;
-#endif
-}
-
-// mi50-qwen4: a 2048-wide Q4_K or Q5_K row on a team of 16 lanes, p the lane of the team, against the block-int8 twin in shared
-// memory (xq its codes, xd its scales, x16 the sums of each 16 codes). The row is 72 (Q4_K) or 88 (Q5_K) 16-byte chunks, a
-// superblock 9 or 11 of them: a header (d, dmin, the 12 scale bytes), Q5_K's two high-bit chunks, then 8 chunks of nibbles, chunk m
-// holding values 16 (m % 2) .. + 15 of sub-blocks 2 (m / 2) (low nibbles) and 2 (m / 2) + 1 (high). Lane p loads chunks p, p + 16,
-// ... (a team reads 256 contiguous bytes a load, every load issued first); the header and high-bit chunks go through the team's
-// slots in shared memory, and each nibble chunk is two sub-block halves: 8 integer dots, then
-//   acc += dx_j (d sc_j (q . x) - dmin m_j sum(x)) for its two sub-blocks j, in the lane's chunk order,
-// and the team's 16 sums by an xor tree. A row's sum depends on the row alone.
-template <typename KT>
-__device__ inline float k45_row(const unsigned char* w, unsigned p, const signed char* xq, const float* xd, const int* x16, int4* aux) {
-    constexpr bool Q5 = __is_same(KT, rq::Q5_K);
-    constexpr unsigned A = Q5 ? 3 : 1, S = A + 8, NC = 8 * S, NI = (NC + 15) / 16;
-    const int4* src = (const int4*)w;
-    int4 v[NI];
-#pragma unroll
-    for (unsigned i = 0; i < NI; ++i) {
-        const unsigned c = p + 16 * i;
-        v[i] = src[c < NC ? c : NC - 1];
-    }
-#pragma unroll
-    for (unsigned i = 0; i < NI; ++i) {
-        const unsigned c = p + 16 * i;
-        if (c < NC && c % S < A) aux[(c / S) * A + c % S] = v[i];
-    }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
-    float acc = 0.0f;
-#pragma unroll
-    for (unsigned i = 0; i < NI; ++i) {
-        const unsigned c = p + 16 * i;
-        if (c >= NC || c % S < A) continue;
-        const unsigned sb = c / S, m = c % S - A, g = m / 2, h = m % 2, j0 = sb * 8 + 2 * g, j1 = j0 + 1;
-        const int4 hd = aux[sb * A];
-        const unsigned char* sc = (const unsigned char*)&hd + 4;
-        const float d = __half2float(__ushort_as_half((unsigned short)(hd.x & 0xffff)));
-        const float dmin = __half2float(__ushort_as_half((unsigned short)((unsigned)hd.x >> 16)));
-        int s0, m0, s1, m1;
-        rq::scale_min_k4((int)(2 * g), sc, s0, m0);
-        rq::scale_min_k4((int)(2 * g + 1), sc, s1, m1);
-        const unsigned q[4] = {(unsigned)v[i].x, (unsigned)v[i].y, (unsigned)v[i].z, (unsigned)v[i].w};
-        unsigned lo[4], hi[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) lo[k] = q[k] & 0x0F0F0F0Fu, hi[k] = (q[k] >> 4) & 0x0F0F0F0Fu;
-        if constexpr (Q5) {
-            const int4 qh4 = aux[sb * A + 1 + h];
-            const unsigned qh[4] = {(unsigned)qh4.x, (unsigned)qh4.y, (unsigned)qh4.z, (unsigned)qh4.w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                lo[k] |= ((qh[k] >> (2 * g)) & 0x01010101u) << 4;
-                hi[k] |= ((qh[k] >> (2 * g + 1)) & 0x01010101u) << 4;
-            }
-        }
-        const int4 xa = *(const int4*)(xq + j0 * 32 + 16 * h), xb = *(const int4*)(xq + j1 * 32 + 16 * h);
-        int d0 = 0, d1 = 0;
-        d0 = dot4_i8((int)lo[0], xa.x, d0), d0 = dot4_i8((int)lo[1], xa.y, d0), d0 = dot4_i8((int)lo[2], xa.z, d0), d0 = dot4_i8((int)lo[3], xa.w, d0);
-        d1 = dot4_i8((int)hi[0], xb.x, d1), d1 = dot4_i8((int)hi[1], xb.y, d1), d1 = dot4_i8((int)hi[2], xb.z, d1), d1 = dot4_i8((int)hi[3], xb.w, d1);
-        const float t0 = fmaf(d * (float)s0, (float)d0, -(dmin * (float)m0) * (float)x16[j0 * 2 + h]);
-        const float t1 = fmaf(d * (float)s1, (float)d1, -(dmin * (float)m1) * (float)x16[j1 * 2 + h]);
-        acc = fmaf(xd[j0], t0, acc);
-        acc = fmaf(xd[j1], t1, acc);
-    }
-#pragma unroll
-    for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 64);
-    return acc;
-}
-
-// mi50-qwen4: an entry's 2048-wide Q4_K or Q5_K gate and up rows in mi50_k45's group form (tools/mi50/moebench: 21 / 26 us a
-// step's routed rows against lane_row's 28 / 34). Block grp of an entry is 16 rows, gate rows 16 grp .. or up rows past ff / 16,
-// a wave 4 of them, a half wave a row at a time with every load issued first; a 32-output slice's last block of its four (a
-// counter a slice) makes act = silu(gate) * up and its twin, as the slice build's epilogue does.
-template <typename KT>
-__device__ inline void gate_up_c(const MfGateUp& a, const RowCall& rc, unsigned long long col, unsigned grp, unsigned y, unsigned* cnt) {
-    constexpr bool Q5 = __is_same(KT, rq::Q5_K);
-    using G = mi50_k45::Group<Q5>;
-    __shared__ int4 lq[kStagedIn / 16];
-    __shared__ float ld[kStagedIn / 32];
-    __shared__ int x32[kStagedIn / 32];
-    __shared__ unsigned last;
-    const unsigned t = threadIdx.x, wave = t / 64, lane = t % 64, l = lane % 32, half = lane / 32;
-    const unsigned ff = (unsigned)rc.nout[0], gpt = ff / 16, row_bytes = G::ROW;
-    if (grp >= 2 * gpt) return;
-    const bool isup = grp >= gpt;
-    const unsigned r0 = (grp % gpt) * 16 + wave * 4;
-    Row rw[2];
-    int4 v[2][G::NV];
-#pragma unroll
-    for (unsigned k = 0; k < 2; ++k) {
-        rw[k] = row_of(rc, (isup ? ff : 0) + r0 + 2 * k + half, row_bytes);
-        mi50_k45::load_group<Q5>(rw[k].w, l, v[k]);
-    }
-    {
-        const int4* gq = (const int4*)(a.q + col * (kStagedIn / 32) * 32);
-        const float* gd = a.dx + col * (kStagedIn / 32);
-        if (t < kStagedIn / 16) lq[t] = gq[t];
-        if (t < kStagedIn / 32) {
-            ld[t] = gd[t];
-            int s = 0;
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                const int4 xv = gq[2 * t + k];
-                s = word_dot(0x01010101, xv.x, s, (signed char)0), s = word_dot(0x01010101, xv.y, s, (signed char)0);
-                s = word_dot(0x01010101, xv.z, s, (signed char)0), s = word_dot(0x01010101, xv.w, s, (signed char)0);
-            }
-            x32[t] = s;
-        }
-    }
-    __syncthreads();
-#pragma unroll
-    for (unsigned k = 0; k < 2; ++k) {
-        const float s = mi50_k45::dot_group<Q5>(v[k], l, (const signed char*)lq, ld, x32);
-        if (l == 0) *rw[k].y = s;
-    }
-    const unsigned slice = (grp % gpt) / 2, ci = y * (ff / 32) + slice;
-    __threadfence();
-    __syncthreads();
-    if (t == 0) last = atomicAdd(cnt + ci, 1u) == 3;
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    if (t < 32) {
-        const unsigned o = slice * 32 + t;
-        const float g = __builtin_nontemporal_load(row_of(rc, o, row_bytes).y), u = __builtin_nontemporal_load(row_of(rc, ff + o, row_bytes).y);
-        const float act = g / (1.0f + expf(-g)) * u;
-        const unsigned long long i = (a.rc.first + y) * ff + o;
-        a.act[i] = act;
-        (void)twin_value<signed char, 127>(act, twin_amax(act), a.aq + i, a.ad + i / 32, (int)t);
-        if (t == 0) cnt[ci] = 0;
-    }
-}
 
 // CN is the chains lane_row holds a lane for the routed cluster, which the host picks the build by (backend_core.hpp step_chains).
 // Block row y below as.s.rows is the shared expert's row y of h when its rows are of the routed type (MfShared typed): the same rows on the shared call, then the row gate's sigmoid on the act.
@@ -5797,30 +5659,6 @@ __device__ inline void gate_up(const MfGateUpS& as, unsigned slice, unsigned y) 
                                    *r.y = v;
                                    sv[lr] = v;
                                });
-    } else if (k45_up<KT>() && nin == kStagedIn) {
-        // mi50-qwen4: k45_row, a team of 16 lanes a row, coalesced 16-byte chunk loads.
-        __shared__ int x16[kStagedIn / 16];
-        __shared__ int4 aux[16][8 * 3];
-        const unsigned t = threadIdx.x, lane = t % 64, p = lane & 15, wave = t / 64, team = t / 16;
-        if (t < kStagedIn / 16) {
-            const int4 xv = lq[t];
-            int sum = 0;
-            sum = word_dot(0x01010101, xv.x, sum, (signed char)0), sum = word_dot(0x01010101, xv.y, sum, (signed char)0);
-            sum = word_dot(0x01010101, xv.z, sum, (signed char)0), sum = word_dot(0x01010101, xv.w, sum, (signed char)0);
-            x16[t] = sum;
-        }
-        __syncthreads();
-#pragma unroll
-        for (unsigned pass = 0; pass < 16 / W; ++pass) {
-            const unsigned lr = pass * 4 * W + wave * 4 + lane / 16;
-            const unsigned o = lr < 32 ? c0 + lr : ff + c0 + lr - 32;
-            const Row r = row_of(rc, o, row_bytes);
-            const float s = k45_row<KT>(r.w, p, (const signed char*)lq, ld, x16, aux[team]);
-            if (p == 0) {
-                *r.y = s;
-                sv[lr] = s;
-            }
-        }
     } else {
         const unsigned lane = threadIdx.x % 64, p = lane & 15, wave = threadIdx.x / 64, units = nin / KT::values * KRaw<KT>::Lane::lanes;
 #pragma unroll

@@ -8569,13 +8569,13 @@ extern "C" __global__ void llmx_expert_round(const unsigned* ids, unsigned* out,
     if (t == 0 && left_s) atomic_store_relaxed_system(unplaced, left_s);
 }
 
-// ---- mi50-qwen4: the fused step's route for up to 4 rows of h (a decode row or an MTP verify window) at 2048 wide, an F32 router
+// ---- mi50-qwen4: the fused step's route for up to 16 rows of h (a decode row or an MTP verify window) at 2048 wide, an F32 router
 // and an F32 row gate (tools/mi50/routebench). llmx_moe_step_route gives each router row one wave and reads the router again for
 // every row of h; here two waves share a router row, every lane's 16 weights in one coalesced batch of 16-byte loads, and each
 // weight serves every row of h. Block NE / 2 takes the row gate; the twin of h as llmx_moe_step_route makes it; the last block out
 // routes each row with mf_route (the same picks for the same scores, which sum in another order, and a row's sums are its own).
 namespace mi50_rtx {
-constexpr unsigned kIn = 2048, kRows = 4;
+constexpr unsigned kIn = 2048, kRows = 16;   // every verify window llmx holds, so a row's sums never take another kernel's order
 } // namespace mi50_rtx
 extern "C" __global__ void __launch_bounds__(256) llmx_rtx_route(MfRoute a) {
     using namespace mi50_rtx;
@@ -8622,5 +8622,5 @@ extern "C" __global__ void __launch_bounds__(256) llmx_rtx_route(MfRoute a) {
     if (!last) return;
     __threadfence();
     if (t == 0) *a.counter = 0;
-    if (w < R) mf_route<4>(a.scores + w * a.nout, a.ids + w * a.k, a.weights + w * a.k, a.k, a.normalize);
+    for (unsigned r = w; r < R; r += 4) mf_route<4>(a.scores + r * a.nout, a.ids + r * a.k, a.weights + r * a.k, a.k, a.normalize);
 }
