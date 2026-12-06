@@ -47,6 +47,8 @@ MTP drafting on and off, and tool calls through Open WebUI.
 - **MoE down, Q6_K at ff 512, on the head's lane layout** (a 16-lane team a row, five loads a lane a task instead of lane_row's
   36, every task's loads issued first): the same 30 us a call in the model (rows matched lane_row's to the last digit). The step's
   256 blocks are one resident round, so a call is one block's chain (stage the twin, load, reduce, combine), not load issue.
+  With the weight loads hoisted before the twin's staging (ids read from global): 36 us, worse; a wave's loads return in issue
+  order, so the staging waited for the weights anyway, and the held rows cost occupancy.
 - **Sparse attention: each stream's slots loaded 4 at a time** (same order and bits): 56 -> 88 us at the ceiling (registers, occupancy).
   **The grouped build (`_g4`, 4 heads share K/V) for one row**: 60-88 us. **The merge's max by a wave and its loads 8 splits ahead**: 10.6 us either way.
 - **GSQ-RCO IQ3_XXS model.** +2% perplexity, 62 vs 65 tok/s in llama.cpp, and llmx faults on the file (upstream's too).

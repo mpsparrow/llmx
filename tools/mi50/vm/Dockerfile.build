@@ -1,0 +1,12 @@
+# Build environment matching llmx's release build (docker/release/build-linux.sh): Ubuntu 22.04, g++-12 and
+# ROCm 7.2.1's HIP headers and compiler, which write faster gfx906 code objects than ROCm 10.1's (94.4 vs 100.4 tok/s).
+FROM ubuntu:22.04
+ARG ROCM_VERSION=7.2.1
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends binutils ca-certificates cmake curl file g++-12 git gnupg make ninja-build python3 >/dev/null \
+ && update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-12 100 \
+ && curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor > /etc/apt/trusted.gpg.d/rocm.gpg \
+ && echo "deb [arch=amd64] https://repo.radeon.com/rocm/apt/${ROCM_VERSION} jammy main" > /etc/apt/sources.list.d/rocm.list \
+ && printf 'Package: *\nPin: origin repo.radeon.com\nPin-Priority: 600\n' > /etc/apt/preferences.d/rocm-pin-600 \
+ && apt-get update -qq && apt-get install -y -qq --no-install-recommends hip-dev rocm-device-libs >/dev/null \
+ && rm -rf /var/lib/apt/lists/*
