@@ -5,6 +5,7 @@
 #include "backends/gpu/kernels/shapes.h"
 #include "backends/gpu/kernels/group.h"
 #include "backends/gpu/kernels/rows.h"
+#include "backends/gpu/kernels/mi50_k45.h"
 
 namespace {
 
@@ -5118,8 +5119,9 @@ struct MfShared {
 struct MfGateUpS {
     MfGateUp g;
     MfShared s;
+    unsigned* cnt;   // mi50-qwen4: gate_up_c's slice counters (zero between launches), or null for the slice grid
 };
-static_assert(offsetof(MfGateUpS, s) == 232 && offsetof(MfGateUpS, s.sq) == 360 && offsetof(MfGateUpS, s.sact) == 384 && offsetof(MfGateUpS, s.std_) == 408 && offsetof(MfGateUpS, s.rows) == 416 && sizeof(MfGateUpS) == 424,
+static_assert(offsetof(MfGateUpS, s) == 232 && offsetof(MfGateUpS, s.sq) == 360 && offsetof(MfGateUpS, s.sact) == 384 && offsetof(MfGateUpS, s.std_) == 408 && offsetof(MfGateUpS, s.rows) == 416 && offsetof(MfGateUpS, cnt) == 424 && sizeof(MfGateUpS) == 432,
               "host packs MfGateUpS by these offsets");
 
 // The 64 rows of a block of four waves, 32 gate and 32 up, as Q8_0 rows a wave each and R a wave, in q8_0_half_one's steps NS a load (rows.h half_steps), which keep a lane's block order and give the one-row build's bits.
@@ -5263,9 +5265,73 @@ __device__ inline float k45_row(const unsigned char* w, unsigned p, const signed
     return acc;
 }
 
+// mi50-qwen4: an entry's 2048-wide Q4_K or Q5_K gate and up rows in mi50_k45's group form (tools/mi50/moebench: 21 / 26 us a
+// step's routed rows against lane_row's 28 / 34). Block grp of an entry is 16 rows, gate rows 16 grp .. or up rows past ff / 16,
+// a wave 4 of them, a half wave a row at a time with every load issued first; a 32-output slice's last block of its four (a
+// counter a slice) makes act = silu(gate) * up and its twin, as the slice build's epilogue does.
+template <typename KT>
+__device__ inline void gate_up_c(const MfGateUp& a, const RowCall& rc, unsigned long long col, unsigned grp, unsigned y, unsigned* cnt) {
+    constexpr bool Q5 = __is_same(KT, rq::Q5_K);
+    using G = mi50_k45::Group<Q5>;
+    __shared__ int4 lq[kStagedIn / 16];
+    __shared__ float ld[kStagedIn / 32];
+    __shared__ int x32[kStagedIn / 32];
+    __shared__ unsigned last;
+    const unsigned t = threadIdx.x, wave = t / 64, lane = t % 64, l = lane % 32, half = lane / 32;
+    const unsigned ff = (unsigned)rc.nout[0], gpt = ff / 16, row_bytes = G::ROW;
+    if (grp >= 2 * gpt) return;
+    const bool isup = grp >= gpt;
+    const unsigned r0 = (grp % gpt) * 16 + wave * 4;
+    Row rw[2];
+    int4 v[2][G::NV];
+#pragma unroll
+    for (unsigned k = 0; k < 2; ++k) {
+        rw[k] = row_of(rc, (isup ? ff : 0) + r0 + 2 * k + half, row_bytes);
+        mi50_k45::load_group<Q5>(rw[k].w, l, v[k]);
+    }
+    {
+        const int4* gq = (const int4*)(a.q + col * (kStagedIn / 32) * 32);
+        const float* gd = a.dx + col * (kStagedIn / 32);
+        if (t < kStagedIn / 16) lq[t] = gq[t];
+        if (t < kStagedIn / 32) {
+            ld[t] = gd[t];
+            int s = 0;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int4 xv = gq[2 * t + k];
+                s = word_dot(0x01010101, xv.x, s, (signed char)0), s = word_dot(0x01010101, xv.y, s, (signed char)0);
+                s = word_dot(0x01010101, xv.z, s, (signed char)0), s = word_dot(0x01010101, xv.w, s, (signed char)0);
+            }
+            x32[t] = s;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned k = 0; k < 2; ++k) {
+        const float s = mi50_k45::dot_group<Q5>(v[k], l, (const signed char*)lq, ld, x32);
+        if (l == 0) *rw[k].y = s;
+    }
+    const unsigned slice = (grp % gpt) / 2, ci = y * (ff / 32) + slice;
+    __threadfence();
+    __syncthreads();
+    if (t == 0) last = atomicAdd(cnt + ci, 1u) == 3;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (t < 32) {
+        const unsigned o = slice * 32 + t;
+        const float g = __builtin_nontemporal_load(row_of(rc, o, row_bytes).y), u = __builtin_nontemporal_load(row_of(rc, ff + o, row_bytes).y);
+        const float act = g / (1.0f + expf(-g)) * u;
+        const unsigned long long i = (a.rc.first + y) * ff + o;
+        a.act[i] = act;
+        (void)twin_value<signed char, 127>(act, twin_amax(act), a.aq + i, a.ad + i / 32, (int)t);
+        if (t == 0) cnt[ci] = 0;
+    }
+}
+
 // CN is the chains lane_row holds a lane for the routed cluster, which the host picks the build by (backend_core.hpp step_chains).
 template <typename KT, int NS, int R, int CN>
-__device__ inline void gate_up(const MfGateUp& a, unsigned slice, unsigned y) {
+__device__ inline void gate_up(const MfGateUp& a, unsigned slice, unsigned y, unsigned* cnt = nullptr) {
     constexpr unsigned W = 4;
     __shared__ int4 lq[kStepIn / 16];
     __shared__ float ld[kStepIn / 32];
@@ -5273,6 +5339,12 @@ __device__ inline void gate_up(const MfGateUp& a, unsigned slice, unsigned y) {
     RowCall rc;
     unsigned long long col;
     if (!routed_entry(a.rc, rc, col, y)) return;
+    if constexpr (__is_same(KT, rq::Q4_K) || __is_same(KT, rq::Q5_K)) {
+        if (cnt) {
+            gate_up_c<KT>(a, rc, col, slice, y, cnt);
+            return;
+        }
+    }
     const unsigned nin = (unsigned)a.nin;
     {
         const int4* gq = (const int4*)(a.q + col * (nin / 32) * 32);
@@ -5460,11 +5532,11 @@ __device__ inline void down(const MfDown& a) {
 #define LLMX_STEP_UP_CN(name, KT, CN)                                                            \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_up_##name(MfGateUpS a) {     \
         if (blockIdx.x < a.s.rows) shared_gate_up<2, 1>(a.s, blockIdx.y, blockIdx.x);            \
-        else gate_up<KT, 2, 1, CN>(a.g, blockIdx.y, blockIdx.x);                                 \
+        else gate_up<KT, 2, 1, CN>(a.g, blockIdx.y, blockIdx.x, a.cnt);                          \
     }                                                                                            \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_up_##name##_w(MfGateUpS a) { \
         if (blockIdx.x < a.s.rows) shared_gate_up<kSteps, 2>(a.s, blockIdx.y, blockIdx.x);       \
-        else gate_up<KT, kSteps, 2, CN>(a.g, blockIdx.y, blockIdx.x);                            \
+        else gate_up<KT, kSteps, 2, CN>(a.g, blockIdx.y, blockIdx.x, a.cnt);                     \
     }
 #define LLMX_STEP_DOWN_CN(name, KT, CN) \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_down_##name(MfDown a) { down<KT, CN>(a); }

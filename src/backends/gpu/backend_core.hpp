@@ -2352,7 +2352,7 @@ public:
         pending_ = Pending{k, false, nullptr, nullptr, nullptr, 0, 0};
         opened_ = true;
     }
-    BufferPtr hc_scratch_, hc_entry_scratch_, topk_work_;
+    BufferPtr hc_scratch_, hc_entry_scratch_, topk_work_, k45c_cnt_;
     int hc_per_cu_[4] = {-1, -1, -1, -1};
     bool hc_refused_ = false;
     // Whether a generated row's mix here fits the entry, so a row's sum in place holds its take for one (GpuCollective::sum_in_place); a backend no mix reaches keeps one launch a sum.
@@ -4140,8 +4140,22 @@ public:
         gc.first = 0ull - rows;
         const Proj sp[2] = {{bytes(s.gate.weight.data), f32(s.gate.out), ff}, {bytes(s.up.weight.data), f32(s.up.out), ff}};
         const RowCall sc = row_call(sp, 2, 0, row_form(kQ8Twins, nin, true), nin);
-        const StepUp u{gc, hq, hd, nin, act, aq, ad, sc, hq, hd, nin, f32(s.act), f32(s.row_gate.out), sq, sd, rows};
-        launch_step(step_up_kernel(gk.twin->step_up, step_chains(*gk.twin, nin), ff / 32 * (entries + rows)), (unsigned)(entries + rows), (unsigned)(ff / 32), Args(u));
+        // mi50-qwen4: 2048-wide Q4_K / Q5_K gate and up rows take gate_up_c, 16 rows a block (2 ff / 16 blocks an entry) and a counter
+        // a 32-output slice; the shared expert's block rows keep their slices and leave the rest.
+        // Opt in (LLMX_K45C=1): in the model it measured 27 us routed-only but 33 with the shared expert's 16 blocks, against 28.5 (docs in tools/mi50).
+        const bool k45c = (gt == quant::GGML_TYPE_Q4_K || gt == quant::GGML_TYPE_Q5_K) && nin == 2048 && ff % 32 == 0 && std::getenv("LLMX_K45C");
+        const size_t gy = k45c ? 2 * ff / 16 : ff / 32;
+        unsigned* cnt = nullptr;
+        if (k45c) {
+            const size_t need = size_mul(entries + rows, ff / 32) * sizeof(unsigned);
+            if (!k45c_cnt_ || k45c_cnt_->size() < need) {
+                k45c_cnt_ = alloc(std::max(need, size_t(64 * 1024)), Memory::device);
+                hold_fill(as_gpu<Api>(*k45c_cnt_).data(), k45c_cnt_->size());
+            }
+            cnt = (unsigned*)as_gpu<Api>(*k45c_cnt_).data();
+        }
+        const StepUp u{gc, hq, hd, nin, act, aq, ad, sc, hq, hd, nin, f32(s.act), f32(s.row_gate.out), sq, sd, rows, cnt};
+        launch_step(step_up_kernel(gk.twin->step_up, step_chains(*gk.twin, nin), gy * (entries + rows)), (unsigned)(entries + rows), (unsigned)gy, Args(u));
         keep_twin({act, entries * ff, true, am, act_slot});
         const TypeKernels& dk = *type_kernels(m.down.type);
         const Projection dn{m.down, Slice{moe_out_.get(), 0}, nin};
@@ -5557,9 +5571,10 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         uint8_t* stq;
         float* std_;
         unsigned long long rows;
+        unsigned* cnt;   // mi50-qwen4: gate_up_c's slice counters, or null
     };
     static_assert(offsetof(StepUp, q) == 184 && offsetof(StepUp, act) == 208 && offsetof(StepUp, sc) == 232 && offsetof(StepUp, sq) == 360 && offsetof(StepUp, sact) == 384 &&
-                      offsetof(StepUp, std_) == 408 && sizeof(StepUp) == 424,
+                      offsetof(StepUp, std_) == 408 && offsetof(StepUp, cnt) == 424 && sizeof(StepUp) == 432,
                   "StepUp is the kernel's layout");
     struct StepDown {
         RoutedCall rc;
