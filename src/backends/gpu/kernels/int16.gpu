@@ -5177,6 +5177,16 @@ __device__ inline void shared_gate_up(const MfShared& a, unsigned slice, unsigne
 
 // The widest h gate_up stages in shared memory (backend_core.hpp kStepIn).
 constexpr unsigned kStepIn = 2560;
+// mi50-qwen4: gate_up's staged rows (Qwen4-35B-A3B's 2048-wide h), for the K-quants whose superblocks are whole 16-byte words.
+constexpr unsigned kStagedIn = 2048;
+template <typename KT>
+__device__ constexpr bool staged_up() {
+#ifdef LLMX_STAGED_UP   // off: lane_row on staged rows measured 62-73 us against 28-34 (bank conflicts, spills, occupancy 2)
+    return __is_same(KT, rq::Q4_K) || __is_same(KT, rq::Q5_K);
+#else
+    return false;
+#endif
+}
 
 // CN is the chains lane_row holds a lane for the routed cluster, which the host picks the build by (backend_core.hpp step_chains).
 template <typename KT, int NS, int R, int CN>
@@ -5204,6 +5214,42 @@ __device__ inline void gate_up(const MfGateUp& a, unsigned slice, unsigned y) {
                                    *r.y = v;
                                    sv[lr] = v;
                                });
+    } else if (staged_up<KT>() && nin == kStagedIn) {
+        // mi50-qwen4: the pass's 16 rows (contiguous in their tensor) come in by coalesced 16-byte loads into shared memory, the next
+        // pass's loads in flight while this one computes; lane_row then reads the staged rows, so every product keeps its bits.
+        constexpr unsigned RB = kStagedIn / KT::values * KT::bytes, PI4 = RB, NPT = (PI4 + 255) / 256;   // a pass: 16 rows, RB int4s
+        __shared__ int4 stg[PI4];
+        const unsigned t = threadIdx.x, lane = t % 64, p = lane & 15, wave = t / 64, units = kStagedIn / KT::values * KRaw<KT>::Lane::lanes;
+        int4 buf[NPT];
+        const auto load = [&](unsigned pass) {
+            const unsigned lr0 = pass * 16, o = lr0 < 32 ? c0 + lr0 : ff + c0 + lr0 - 32;
+            const int4* src = (const int4*)row_of(rc, o, RB).w;
+#pragma unroll
+            for (unsigned j = 0; j < NPT; ++j) {
+                const unsigned i = t + 256 * j;
+                if (j + 1 < NPT || i < PI4) buf[j] = src[i < PI4 ? i : 0];
+            }
+        };
+        load(0);
+#pragma unroll
+        for (unsigned pass = 0; pass < 16 / W; ++pass) {
+#pragma unroll
+            for (unsigned j = 0; j < NPT; ++j) {
+                const unsigned i = t + 256 * j;
+                if (i < PI4) stg[i] = buf[j];
+            }
+            if (pass + 1 < 16 / W) load(pass + 1);
+            lds_sync();
+            const unsigned lr = pass * 4 * W + wave * 4 + lane / 16;
+            const unsigned o = lr < 32 ? c0 + lr : ff + c0 + lr - 32;
+            const Row r = row_of(rc, o, row_bytes);
+            const float s = lane_row<KT, CN>((const unsigned char*)stg + (wave * 4 + lane / 16) * RB, units, a.rc.c.cluster, p, lq, ld);
+            if (p == 0) {
+                *r.y = s;
+                sv[lr] = s;
+            }
+            lds_sync();
+        }
     } else {
         const unsigned lane = threadIdx.x % 64, p = lane & 15, wave = threadIdx.x / 64, units = nin / KT::values * KRaw<KT>::Lane::lanes;
 #pragma unroll
@@ -5379,21 +5425,23 @@ LLMX_STEP_DOWN_CN(q8_0, rq::Q8_0, 1)
 #endif
 
 // ---- mi50-qwen4: Qwen4-35B-A3B's hyper-connection entry on gfx906 (tools/mi50/hcx.gpu, where it is developed and benchmarked) ----
-// mi50-qwen4: the hyper-connection entry (pending inject + mix) for Qwen4-35B-A3B's shape, 4 streams x 2048, low rank 256,
-// one generated row, on gfx906 (64-lane waves). Same argument and results as int16.gpu's llmx_hc_entry<1> (sums in another order).
+// mi50-qwen4: the hyper-connection entry (an optional pending inject, then the mix) for Qwen4-35B-A3B's shape, 4 streams x 2048,
+// low rank 256, on gfx906 (64-lane waves), for up to C generated rows a launch (a decode row, or an MTP verify window's rows).
+// Same argument and results as int16.gpu's llmx_hc_entry (sums in another order); every row's arithmetic is the one-row build's, so a
+// row has the same bits whatever the launch holds (drafting on and off give the same text).
 //
 // Why a new kernel: llmx_hc_entry loads each lane's two Q8_0 blocks (68 bytes) as 17 dword loads at a 68-byte lane stride, so
 // every load instruction touches ~17 cache lines for 64 useful bytes, and its 64 blocks leave 4 of the MI50's 60 CUs with two:
-// 24.6 us a call (181 GB/s of its 4.46 MB of weights). Here every weight byte is read by a fully coalesced dword load (lane l
-// reads dword l + 64 j of a contiguous run), every load of a wave is issued before the first is used (a fixed count, so the
-// compiler waits on the activations alone), and the bytes go through LDS, where a lane reads its 68-byte pair. Work is cut in
-// equal units over every wave of a grid of 3 blocks a CU (180 on the MI50):
-//   phase 1: 2048 down units (a row's 1024-value K group, 1088 bytes): the inject, y = x' * norm_w and its 8-bit twin for the
-//            block's K groups, each unit's dot; a K group's first block also its sum of squares, the next part's inject
-//            partials and x' (scratch). The up rows of phase 2 start loading as the grid arrives.
-//   phase 2: every block makes low = silu(scale * sum_h rr_h * down_h) and its twin; 512 up units (16 rows of one stream and
-//            32-value chunk, 4352 bytes) over the grid; a chunk's last unit to finish (a counter a chunk) mixes it and writes
-//            out and its twin. No second grid barrier.
+// 24.6 us a call at one row (181 GB/s of its 4.46 MB of weights), 47 us at three. Here every weight byte is read once by a fully
+// coalesced dword load (lane l reads dword l + 64 j of a contiguous run), all of a wave's loads are issued before the first is used,
+// the bytes go through LDS where a lane reads its 68-byte pair, and each staged pair serves every row. Work is cut in equal units
+// over every wave of a resident grid:
+//   phase 1: 2048 down units (a row's 1024-value K group, 1088 bytes): the inject (one row with a pending block), y = x' * norm_w
+//            and its 8-bit twin for the block's K groups, each unit's dot for every row; a K group's first block also its sums of
+//            squares, the next part's inject partials and x' (scratch). The up rows of phase 2 start loading as the grid arrives.
+//   phase 2: every block makes each row's low = silu(scale * sum_h rr_h * down_h) and its twin; 512 up units (16 rows of one stream
+//            and 32-value chunk, 4352 bytes) over the grid; a chunk's last unit to finish (a counter a chunk) mixes it for every row
+//            and writes out and its twin. No second grid barrier.
 namespace mi50_hcx {
 constexpr int kT = 256;                                   // threads a block, 4 waves
 constexpr unsigned kH = 4, kE = 2048, kR = kH * kE, kL = 256;
@@ -5406,11 +5454,11 @@ constexpr unsigned kUChunk = 32, kNChunk = kE / kUChunk;  // 64 mix chunks of 32
 constexpr unsigned kURows = 16, kUUnits = kH * kE / kURows;   // 512 up units of 16 rows
 constexpr unsigned kUUnitW = kURows * kURowW;             // an up unit's dwords: 1088 = 17 a lane
 constexpr unsigned kUArrive = kH * kUChunk / kURows;      // units a chunk: 8
-constexpr unsigned kMaxDU = 3;                            // down units a wave at most: a grid of at least 171 blocks
-// The scratch (HcEntry::part), in floats: down partials [g][o], squares [g], inject partials [g][r], gates [h * E + d], x' [R],
-// then a chunk's arrival counters (unsigned), zero between launches.
-constexpr unsigned kPDown = 0, kPSs = kPDown + kNG * kL, kPInj = kPSs + kNG, kPGate = kPInj + kNG * kH + 24, kPXs = kPGate + kR,
-                   kPCnt = kPXs + kR, kPBar = kPCnt + kNChunk, kPEnd = kPBar + 2;   // kPBar: the grid barrier's 64-bit counter
+// The scratch (HcEntry::part), in floats: the chunk counters (unsigned) and each build's 64-bit grid counter first, then a row's
+// down partials [g][o], squares [g], inject partials [g][r], gates [h * E + d] and x' [R] a row; counters zero between launches.
+constexpr unsigned kPCnt = 0, kPBar = 64, kPRow0 = 128;  // kPBar + 2 * build: a build's grid counter (its grid never changes)
+constexpr unsigned kRDown = 0, kRSs = kRDown + kNG * kL, kRInj = kRSs + kNG, kRGate = kRInj + kNG * kH + 24, kRXs = kRGate + kR,
+                   kRow = kRXs + kR;                      // a row's floats
 
 struct HcEntry {
     float* x;
@@ -5460,14 +5508,15 @@ __device__ inline signed char twin_q(float v, float inv) {
     return (signed char)(r < 0.0f ? -t : t);
 }
 __device__ inline bool twin_fast(float amax) { return amax >= 0x1p-100f && amax <= 0x1p100f; }
+__device__ inline void wave_lds() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+}
 // The grid barrier on a 64-bit counter that only grows: launch k's blocks see k * NB .. (k + 1) * NB - 1 when they arrive, so the
-// target comes from the arrival itself and nothing resets the counter (no exit counter, no last block).
-__device__ inline void grid_sync64(unsigned long long* bar, unsigned nb, unsigned wave, unsigned lane, bool stores = true) {
-    (void)lane;
-    if (stores) stores_sync();
-    else lds_sync();
+// target comes from the arrival itself and nothing resets the counter (a build keeps its grid, and its own counter).
+__device__ inline void grid_sync64(unsigned long long* bar, unsigned nb, unsigned wave) {
     if (wave == 0) {
-        // The first wave on the scalar path: s_atomic_add_x2 returns the count before this block's arrival.
         unsigned long long old = 1ull;
         asm volatile("s_atomic_add_x2 %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : "+s"(old) : "s"(bar) : "memory");
         const unsigned long long target = (old / nb + 1) * nb;
@@ -5477,47 +5526,40 @@ __device__ inline void grid_sync64(unsigned long long* bar, unsigned nb, unsigne
     }
     acquire_sync();
 }
-__device__ inline void wave_lds() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
-}
 
+// C rows at most, a wave at most MAXDU down units (a grid of at least 2048 / (4 MAXDU) blocks), BUILD the grid counter's index.
+template <unsigned C, unsigned MAXDU, unsigned BUILD>
 __device__ inline void hcx(const HcEntry& a) {
-    __shared__ unsigned stage[4][kUUnitW];                // a wave's staged weights: up to 3 down units (816 dwords) or an up unit
-    __shared__ __attribute__((aligned(16))) signed char yq[2][kKG];   // the twin of y for the block's (at most two) K groups
-    __shared__ float yd[2][kKG / 32];
-    __shared__ __attribute__((aligned(16))) signed char lq[kL];       // the twin of low
-    __shared__ float ldd[kL / 32];
-    __shared__ float red[4][8];
-    __shared__ float rr[kH];
+    __shared__ unsigned stage[4][MAXDU * kDSegW > kUUnitW ? MAXDU * kDSegW : kUUnitW];   // a wave's staged weights
+    __shared__ __attribute__((aligned(16))) signed char yq[C][2][kKG];   // each row's twin of y for the block's (at most two) K groups
+    __shared__ float yd[C][2][kKG / 32];
+    __shared__ __attribute__((aligned(16))) signed char lq[C][kL];      // each row's twin of low
+    __shared__ float ldd[C][kL / 32];
+    __shared__ float red[4][C][8];
+    __shared__ float rr[C][kH];
     const unsigned NB = gridDim.x, b = blockIdx.x, t = threadIdx.x, wave = t / 64, lane = t % 64;
-    const unsigned W = NB * 4, gw = b * 4 + wave;
+    const unsigned W = NB * 4, gw = b * 4 + wave, N = C == 1 ? 1u : a.cols;
     float* const P = a.part;
+    float* const PR = P + kPRow0;
+    unsigned* const cnt = (unsigned*)(P + kPCnt);
     // The block's units, its K groups, and whether it starts one (then it also makes the group's sums).
     const unsigned u0 = gw * kDUnits / W, u1 = (gw + 1) * kDUnits / W;
     const unsigned bu0 = b * 4 * kDUnits / W, bu1 = (b * 4 + 4) * kDUnits / W;
     const unsigned g0 = bu0 / kL, ng = (bu1 - 1) / kL - g0 + 1;
-#ifndef NOLEAD
-    const int lead = bu0 % kL == 0 ? 0 : (bu0 / kL + 1) * kL < bu1 ? 1 : -1;
-#else
-    const int lead = -1;
-#endif   // which of the block's groups it starts, if any
-    // ---- loads, activations first (a wave's loads return in issue order).
-    float4 xv[2], wv[2], bv[2], iv[kH];
+    const int lead = bu0 % kL == 0 ? 0 : (bu0 / kL + 1) * kL < bu1 ? 1 : -1;   // which of the block's groups it starts, if any
     const unsigned i4 = t * 4;
+    // ---- loads, activations first (a wave's loads return in issue order).
+    float4 xv[C][2], wv[2], bv[2];
 #pragma unroll
     for (unsigned gi = 0; gi < 2; ++gi) {
         const unsigned g = g0 + (gi < ng ? gi : 0), gbase = g * kKG, dbase = (g % 2) * kKG;
-#ifndef NOACT
-        xv[gi] = *(const float4*)(a.x + gbase + i4);
+#pragma unroll
+        for (unsigned c = 0; c < C; ++c) xv[c][gi] = *(const float4*)(a.x + (unsigned long long)(c < N ? c : 0) * kR + gbase + i4);
         wv[gi] = *(const float4*)(a.nw + gbase + i4);
-        bv[gi] = *(const float4*)(a.blk + dbase + i4);
-#else
-        xv[gi] = make_float4(gbase, i4, 1.f, 2.f); wv[gi] = make_float4(1.f, 1.f, 1.f, 1.f); bv[gi] = make_float4(dbase, 0.f, 0.f, 0.f);
-#endif
+        bv[gi] = a.blk ? *(const float4*)(a.blk + dbase + i4) : make_float4(0.f, 0.f, 0.f, 0.f);
     }
     const bool injl = lead >= 0 && a.inj;
+    float4 iv[kH];
     {
         const unsigned gbase = (g0 + (lead > 0 ? 1 : 0)) * kKG;
 #pragma unroll
@@ -5525,213 +5567,195 @@ __device__ inline void hcx(const HcEntry& a) {
     }
     float ginv[kH];
 #pragma unroll
-    for (unsigned h = 0; h < kH; ++h) ginv[h] = a.gin[h];
-    // The wave's down units, always kMaxDU of them (a unit past the wave's range reloads its first), so the count is fixed.
-    unsigned wr[kMaxDU][5];
+    for (unsigned h = 0; h < kH; ++h) ginv[h] = a.blk ? a.gin[h] : 0.0f;
+    // The wave's down units, always MAXDU of them (a unit past the wave's range reloads its first), so the count is fixed.
+    unsigned wr[MAXDU][5];
 #pragma unroll
-    for (unsigned k = 0; k < kMaxDU; ++k) {
+    for (unsigned k = 0; k < MAXDU; ++k) {
         const unsigned u = u0 + k < u1 ? u0 + k : u0, g = u / kL, o = u % kL;
         const unsigned* src = (const unsigned*)(a.down + (unsigned long long)o * kDRowB + g * (kKG / 32 * 34));
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) wr[k][j] = src[lane + 64 * j];
         wr[k][4] = src[256 + (lane & 15)];
     }
-    // ---- the twin of y = (x + 2 sigmoid(gin / H) blk) * norm_w for each of the block's groups.
-    float xk[2][4];
+    // ---- each row's twin of y = x' * norm_w, x' = x + 2 sigmoid(gin / H) blk with a pending block (one row), else x.
 #pragma unroll
-    for (unsigned gi = 0; gi < 2; ++gi) {
-        const unsigned g = g0 + gi, h = (g / 2) % kH;
-        const float wgt = 2.0f * sigm(ginv[h] / (float)kH);
-        const float4 X = xv[gi], Wn = wv[gi], Bv = bv[gi];
-        const float xs[4] = {fmaf(Bv.x, wgt, X.x), fmaf(Bv.y, wgt, X.y), fmaf(Bv.z, wgt, X.z), fmaf(Bv.w, wgt, X.w)};
-        const float y[4] = {xs[0] * Wn.x, xs[1] * Wn.y, xs[2] * Wn.z, xs[3] * Wn.w};
+    for (unsigned c = 0; c < C; ++c) {
+        if (c >= N) break;
 #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) xk[gi][j] = xs[j];
-        if (gi >= ng) continue;
-        const float am = xmax(fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3]))), 4);
-        if (twin_fast(am)) {
-            const float inv = 127.0f / am;
-            char4 q;
-            q.x = twin_q(y[0], inv), q.y = twin_q(y[1], inv), q.z = twin_q(y[2], inv), q.w = twin_q(y[3], inv);
-            *(char4*)(yq[gi] + i4) = q;
-            if (i4 % 32 == 0) yd[gi][i4 / 32] = am / 127.0f;
-        } else {
+        for (unsigned gi = 0; gi < 2; ++gi) {
+            if (gi >= ng) break;
+            const unsigned g = g0 + gi, h = g / 2;
+            const float4 X = xv[c][gi], Wn = wv[gi];
+            float xs[4] = {X.x, X.y, X.z, X.w};
+            if (a.blk) {
+                const float wgt = 2.0f * sigm(ginv[h] / (float)kH);
+                const float4 Bv = bv[gi];
+                xs[0] = fmaf(Bv.x, wgt, X.x), xs[1] = fmaf(Bv.y, wgt, X.y), xs[2] = fmaf(Bv.z, wgt, X.z), xs[3] = fmaf(Bv.w, wgt, X.w);
+            }
+            const float y[4] = {xs[0] * Wn.x, xs[1] * Wn.y, xs[2] * Wn.z, xs[3] * Wn.w};
+            const float am = xmax(fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3]))), 4);
+            if (twin_fast(am)) {
+                const float inv = 127.0f / am;
+                char4 q;
+                q.x = twin_q(y[0], inv), q.y = twin_q(y[1], inv), q.z = twin_q(y[2], inv), q.w = twin_q(y[3], inv);
+                *(char4*)(yq[c][gi] + i4) = q;
+                if (i4 % 32 == 0) yd[c][gi][i4 / 32] = am / 127.0f;
+            } else {
 #pragma unroll
-            for (unsigned j = 0; j < 4; ++j)
-                (void)twin_value<signed char, 127>(y[j], am, yq[gi] + i4 + j, yd[gi] + (i4 + j) / 32, (int)((i4 + j) % 32));
-        }
-        if ((int)gi == lead) {
-            // The group's squares, the next part's inject partials, and x' for the mix.
-            float v[5] = {xs[0] * xs[0] + xs[1] * xs[1] + xs[2] * xs[2] + xs[3] * xs[3], 0.0f, 0.0f, 0.0f, 0.0f};
+                for (unsigned j = 0; j < 4; ++j)
+                    (void)twin_value<signed char, 127>(y[j], am, yq[c][gi] + i4 + j, yd[c][gi] + (i4 + j) / 32, (int)((i4 + j) % 32));
+            }
+            if ((int)gi == lead) {
+                // The group's squares, the next part's inject partials, and x' for the mix and the write back.
+                float v[5] = {xs[0] * xs[0] + xs[1] * xs[1] + xs[2] * xs[2] + xs[3] * xs[3], 0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-            for (unsigned r = 0; r < kH; ++r) v[1 + r] = iv[r].x * y[0] + iv[r].y * y[1] + iv[r].z * y[2] + iv[r].w * y[3];
+                for (unsigned r = 0; r < kH; ++r) v[1 + r] = iv[r].x * y[0] + iv[r].y * y[1] + iv[r].z * y[2] + iv[r].w * y[3];
 #pragma unroll
-            for (unsigned k = 0; k < 5; ++k) v[k] = xsum(v[k], 32);
-            if (lane < 5) red[wave][lane] = lane == 0 ? v[0] : lane == 1 ? v[1] : lane == 2 ? v[2] : lane == 3 ? v[3] : v[4];
-            *(float4*)(P + kPXs + g * kKG + i4) = make_float4(xs[0], xs[1], xs[2], xs[3]);
+                for (unsigned k = 0; k < 5; ++k) v[k] = xsum(v[k], 32);
+                if (lane < 5) red[wave][c][lane] = lane == 0 ? v[0] : lane == 1 ? v[1] : lane == 2 ? v[2] : lane == 3 ? v[3] : v[4];
+                *(float4*)(PR + c * kRow + kRXs + g * kKG + i4) = make_float4(xs[0], xs[1], xs[2], xs[3]);
+            }
         }
     }
-#ifndef NOSYNC1
     __syncthreads();
-#endif
-    if (lead >= 0 && t < 5) {
-        const unsigned g = g0 + lead;
-        const float s = red[0][t] + red[1][t] + red[2][t] + red[3][t];
-        if (t == 0) P[kPSs + g] = s;
-        else if (injl) P[kPInj + g * kH + t - 1] = s;
+    if (lead >= 0 && t < 5 * N) {
+        const unsigned g = g0 + lead, c = t / 5, k = t % 5;
+        const float s = red[0][c][k] + red[1][c][k] + red[2][c][k] + red[3][c][k];
+        if (k == 0) PR[c * kRow + kRSs + g] = s;
+        else if (injl) PR[c * kRow + kRInj + g * kH + k - 1] = s;
     }
-    // ---- each down unit's dot: the wave stages its units, a 16-lane quarter a unit, a lane a pair of its 16.
+    // ---- each down unit's dot for every row: the wave stages its units, a 16-lane quarter a unit, a lane a pair of its 16.
 #pragma unroll
-    for (unsigned k = 0; k < kMaxDU; ++k) {
+    for (unsigned k = 0; k < MAXDU; ++k) {
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) stage[wave][k * kDSegW + lane + 64 * j] = wr[k][j];
         if (lane < kDSegW - 256) stage[wave][k * kDSegW + 256 + lane] = wr[k][4];
     }
     wave_lds();
-    {
-        const unsigned q = lane / 16, p = lane % 16, u = u0 + q;
-        float v = 0.0f;
-        if (q < kMaxDU && u < u1) {
-            const unsigned gi = u / kL - g0;
-#ifndef NODOT
-            v = pair_dot(&stage[wave][q * kDSegW + 17 * p], (const int*)(yq[gi] + 64 * p), yd[gi] + 2 * p);
-#else
-            v = __uint_as_float(stage[wave][q * kDSegW + 17 * p]) + (float)yq[gi][64 * p];
-#endif
+#pragma unroll
+    for (unsigned k0 = 0; k0 < MAXDU; k0 += 4) {
+        const unsigned q = lane / 16, p = lane % 16, k = k0 + q, u = u0 + k;
+        const bool on = k < MAXDU && u < u1;
+        const unsigned gi = on ? u / kL - g0 : 0;
+#pragma unroll
+        for (unsigned c = 0; c < C; ++c) {
+            if (c >= N) break;
+            float v = 0.0f;
+            if (on) v = pair_dot(&stage[wave][k * kDSegW + 17 * p], (const int*)(yq[c][gi] + 64 * p), yd[c][gi] + 2 * p);
+            v = xsum(v, 8);
+            if (p == 0 && on) PR[c * kRow + kRDown + u] = v;   // unit u = g * L + o is down partial [g][o]
         }
-        v = xsum(v, 8);
-        if (p == 0 && q < kMaxDU && u < u1) P[kPDown + u] = v;   // unit u = g * L + o is down partial [g][o]
     }
-#ifdef CUT1
-    return;
-#endif
-    // ---- the grid barrier; then the partials (first, as loads return in order), the wave's up unit, and low from the partials.
-#ifndef UPLATE
+    // ---- the grid barrier, the wave's up unit loading as it arrives (unit v on wave v * W / kUUnits, over every block).
     stores_sync();
-    unsigned vunit = ~0u;
-    {
-        const unsigned v = (gw * kUUnits + W - 1) / W;
-        if (v < kUUnits && v * W / kUUnits == gw) vunit = v;
-    }
+    // The wave's up units: v0 .. v1 - 1 of 512 over W waves (one or none a wave from 512 waves, up to two below).
+    const unsigned v0 = gw * kUUnits / W, v1 = (gw + 1) * kUUnits / W;
     unsigned ur[kUUnitW / 64];
-    {
-        const unsigned v = vunit == ~0u ? 0u : vunit;   // rows v * 16 .. + 15, contiguous
+    const auto up_load = [&](unsigned v) {   // rows v * 16 .. + 15, contiguous
         const unsigned* src = (const unsigned*)(a.up + (unsigned long long)v * kURows * (kURowW * 4));
 #pragma unroll
         for (unsigned j = 0; j < kUUnitW / 64; ++j) ur[j] = src[lane + 64 * j];
-    }
-    grid_sync64((unsigned long long*)(P + kPBar), NB, wave, lane, false);
-    float pd[kNG], ss[kNG];
+    };
+    up_load(v0 < kUUnits ? v0 : 0);
+    grid_sync64((unsigned long long*)(P + kPBar) + BUILD, NB, wave);
+    // ---- each row's roots, low and its twin, inject gates; x written back by the groups' first blocks.
 #pragma unroll
-    for (unsigned g = 0; g < kNG; ++g) pd[g] = P[kPDown + g * kL + t];
+    for (unsigned c = 0; c < C; ++c) {
+        if (c >= N) break;
+        const float* R0 = PR + c * kRow;
+        float pd[kNG], ss[kNG];
 #pragma unroll
-    for (unsigned g = 0; g < kNG; ++g) ss[g] = P[kPSs + g];
-#else
-    grid_sync64((unsigned long long*)(P + kPBar), NB, wave, lane);
-    float pd[kNG], ss[kNG];
+        for (unsigned g = 0; g < kNG; ++g) pd[g] = R0[kRDown + g * kL + t];
 #pragma unroll
-    for (unsigned g = 0; g < kNG; ++g) pd[g] = P[kPDown + g * kL + t];
+        for (unsigned g = 0; g < kNG; ++g) ss[g] = R0[kRSs + g];
+        float rrv[kH];
 #pragma unroll
-    for (unsigned g = 0; g < kNG; ++g) ss[g] = P[kPSs + g];
-    unsigned vunit = ~0u;
-    {
-        const unsigned v = (gw * kUUnits + W - 1) / W;
-        if (v < kUUnits && v * W / kUUnits == gw) vunit = v;
-    }
-    unsigned ur[kUUnitW / 64];
-    {
-        const unsigned v = vunit == ~0u ? 0u : vunit;   // rows v * 16 .. + 15, contiguous
-        const unsigned* src = (const unsigned*)(a.up + (unsigned long long)v * kURows * (kURowW * 4));
-#pragma unroll
-        for (unsigned j = 0; j < kUUnitW / 64; ++j) ur[j] = src[lane + 64 * j];
-    }
-#endif
-    float rrv[kH];
-#pragma unroll
-    for (unsigned h = 0; h < kH; ++h) rrv[h] = 1.0f / sqrtf((ss[2 * h] + ss[2 * h + 1]) / (float)kE + a.eps);
-    if (t < kH) rr[t] = rrv[t];
-    {
+        for (unsigned h = 0; h < kH; ++h) rrv[h] = 1.0f / sqrtf((ss[2 * h] + ss[2 * h + 1]) / (float)kE + a.eps);
+        if (t < kH) rr[c][t] = rrv[t];
         float v = 0.0f;
 #pragma unroll
         for (unsigned h = 0; h < kH; ++h) v = fmaf(rrv[h], pd[2 * h] + pd[2 * h + 1], v);
         v = v * a.scale;
         const float y = v / (1.0f + expf(-v));
-        if (b == 0) a.low[t] = y;
+        if (b == 0) a.low[c * kL + t] = y;
         const float am = xmax(fabsf(y), 16);
         if (twin_fast(am)) {
-            lq[t] = twin_q(y, 127.0f / am);
-            if (t % 32 == 0) ldd[t / 32] = am / 127.0f;
+            lq[c][t] = twin_q(y, 127.0f / am);
+            if (t % 32 == 0) ldd[c][t / 32] = am / 127.0f;
         } else {
-            (void)twin_value<signed char, 127>(y, am, lq + t, ldd + t / 32, (int)(t % 32));
+            (void)twin_value<signed char, 127>(y, am, lq[c] + t, ldd[c] + t / 32, (int)(t % 32));
         }
-    }
-    if (a.inj && b == 0 && t < kH) {
-        float v = 0.0f;
-        for (unsigned h = 0; h < kH; ++h) v = fmaf(rrv[h], P[kPInj + (2 * h) * kH + t] + P[kPInj + (2 * h + 1) * kH + t], v);
-        a.injg[t] = v;
-    }
-    if (lead >= 0) {
-        const bool l1 = lead > 0;
-        *(float4*)(a.x + (g0 + (l1 ? 1 : 0)) * kKG + i4) =
-            make_float4(l1 ? xk[1][0] : xk[0][0], l1 ? xk[1][1] : xk[0][1], l1 ? xk[1][2] : xk[0][2], l1 ? xk[1][3] : xk[0][3]);
+        if (a.inj && b == 0 && t < kH) {
+            float w = 0.0f;
+            for (unsigned h = 0; h < kH; ++h) w = fmaf(rrv[h], R0[kRInj + (2 * h) * kH + t] + R0[kRInj + (2 * h + 1) * kH + t], w);
+            a.injg[c * kH + t] = w;
+        }
+        if (lead >= 0 && a.blk) {
+            const unsigned gbase = (g0 + (lead > 0 ? 1 : 0)) * kKG;
+            *(float4*)(a.x + (unsigned long long)c * kR + gbase + i4) = *(const float4*)(R0 + kRXs + gbase + i4);
+        }
     }
     lds_sync();
-#ifdef CUT2
-    return;
-#endif
-    if (vunit == ~0u) return;
-    // ---- the up unit: 16 rows, a lane a (row, pair), 4 lanes a row.
+    for (unsigned v = v0; v < v1; ++v) {
+        if (v != v0) up_load(v);
+        // ---- the up unit for every row: 16 rows, a lane a (row, pair), 4 lanes a row.
 #pragma unroll
-    for (unsigned j = 0; j < kUUnitW / 64; ++j) stage[wave][lane + 64 * j] = ur[j];
-    wave_lds();
-    const unsigned row0 = vunit * kURows, c = (row0 % kE) / kUChunk;   // row0 = h * E + d0
-    {
-        const unsigned r = lane / 4, p = lane % 4;
-        float v = pair_dot(&stage[wave][r * kURowW + 17 * p], (const int*)(lq + 64 * p), ldd + 2 * p);
-        v = xsum(v, 2);
-        if (p == 0) P[kPGate + row0 + r] = v;
-    }
-#ifdef CUT3
-    return;
-#endif
-    // ---- the chunk's arrival: its last unit mixes it.
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    unsigned old = 0;
-    if (lane == 0) old = atomicAdd((unsigned*)(P + kPCnt) + c, 1u);
-    old = __shfl(old, 0, 64);
-    if (old != kUArrive - 1) return;
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    if (lane < kUChunk) {
-        const unsigned d = c * kUChunk + lane;
-        float gs[kH], xs[kH], ws[kH];
+        for (unsigned j = 0; j < kUUnitW / 64; ++j) stage[wave][lane + 64 * j] = ur[j];
+        wave_lds();
+        const unsigned row0 = v * kURows, ch = (row0 % kE) / kUChunk;   // row0 = h * E + d0
 #pragma unroll
-        for (unsigned s = 0; s < kH; ++s) {
-            gs[s] = P[kPGate + s * kE + d];
-            xs[s] = P[kPXs + s * kE + d];
-            ws[s] = a.nw[s * kE + d];
+        for (unsigned c = 0; c < C; ++c) {
+            if (c >= N) break;
+            const unsigned r = lane / 4, p = lane % 4;
+            float v = pair_dot(&stage[wave][r * kURowW + 17 * p], (const int*)(lq[c] + 64 * p), ldd[c] + 2 * p);
+            v = xsum(v, 2);
+            if (p == 0) PR[c * kRow + kRGate + row0 + r] = v;
         }
-        float sum = 0.0f;
+        // ---- the chunk's arrival: its last unit mixes it for every row.
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        unsigned old = 0;
+        if (lane == 0) old = atomicAdd(cnt + ch, 1u);
+        old = __shfl(old, 0, 64);
+        if (old != kUArrive - 1) continue;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #pragma unroll
-        for (unsigned s = 0; s < kH; ++s) sum = fmaf(xs[s] * (rr[s] * ws[s]), sigm(gs[s]), sum);
-        const float o = sum / (float)kH;
-        a.out[d] = o;
-        if (a.oq) {
-            const float am = xmax(fabsf(o), 16);
-            if (twin_fast(am)) {
-                a.oq[d] = twin_q(o, 127.0f / am);
-                if (lane == 0) a.od[d / 32] = am / 127.0f;
-            } else {
-                (void)twin_value<signed char, 127>(o, am, a.oq + d, a.od + d / 32, (int)lane);
+        for (unsigned c = 0; c < C; ++c) {
+            if (c >= N) break;
+            if (lane < kUChunk) {
+                const float* R0 = PR + c * kRow;
+                const unsigned d = ch * kUChunk + lane;
+                float gs[kH], xs[kH], ws[kH];
+#pragma unroll
+                for (unsigned s = 0; s < kH; ++s) {
+                    gs[s] = R0[kRGate + s * kE + d];
+                    xs[s] = a.blk ? R0[kRXs + s * kE + d] : a.x[(unsigned long long)c * kR + s * kE + d];
+                    ws[s] = a.nw[s * kE + d];
+                }
+                float sum = 0.0f;
+#pragma unroll
+                for (unsigned s = 0; s < kH; ++s) sum = fmaf(xs[s] * (rr[c][s] * ws[s]), sigm(gs[s]), sum);
+                const float o = sum / (float)kH;
+                const unsigned long long oi = (unsigned long long)c * kE + d;
+                a.out[oi] = o;
+                if (a.oq) {
+                    const float am = xmax(fabsf(o), 16);
+                    if (twin_fast(am)) {
+                        a.oq[oi] = twin_q(o, 127.0f / am);
+                        if (lane == 0) a.od[oi / 32] = am / 127.0f;
+                    } else {
+                        (void)twin_value<signed char, 127>(o, am, a.oq + oi, a.od + oi / 32, (int)lane);
+                    }
+                }
             }
         }
+        if (lane == 0) atomicExch(cnt + ch, 0u);
+        wave_lds();
     }
-    if (lane == 0) atomicExch((unsigned*)(P + kPCnt) + c, 0u);
 }
 } // namespace
 
-#ifndef HCX_OCC
-#define HCX_OCC 3
-#endif
-extern "C" __global__ void __launch_bounds__(mi50_hcx::kT, HCX_OCC) llmx_hcx_entry(mi50_hcx::HcEntry a) {
-    mi50_hcx::hcx(a);
-}
+// One row (a decode row, a drafted row): a grid of 3 blocks a CU (180 on the MI50, at least 171).
+extern "C" __global__ void __launch_bounds__(mi50_hcx::kT, 3) llmx_hcx_entry(mi50_hcx::HcEntry a) { mi50_hcx::hcx<1, 3, 0>(a); }
+// Up to 4 rows (an MTP verify window), the inject already applied: a grid of 2 blocks a CU (120 on the MI50, at least 103).
+extern "C" __global__ void __launch_bounds__(mi50_hcx::kT, 2) llmx_hcx_entry4(mi50_hcx::HcEntry a) { mi50_hcx::hcx<4, 5, 1>(a); }
