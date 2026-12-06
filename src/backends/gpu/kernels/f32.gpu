@@ -8568,3 +8568,59 @@ extern "C" __global__ void llmx_expert_round(const unsigned* ids, unsigned* out,
     __syncthreads();
     if (t == 0 && left_s) atomic_store_relaxed_system(unplaced, left_s);
 }
+
+// ---- mi50-qwen4: the fused step's route for up to 4 rows of h (a decode row or an MTP verify window) at 2048 wide, an F32 router
+// and an F32 row gate (tools/mi50/routebench). llmx_moe_step_route gives each router row one wave and reads the router again for
+// every row of h; here two waves share a router row, every lane's 16 weights in one coalesced batch of 16-byte loads, and each
+// weight serves every row of h. Block NE / 2 takes the row gate; the twin of h as llmx_moe_step_route makes it; the last block out
+// routes each row with mf_route (the same picks for the same scores, which sum in another order, and a row's sums are its own).
+namespace mi50_rtx {
+constexpr unsigned kIn = 2048, kRows = 4;
+} // namespace mi50_rtx
+extern "C" __global__ void __launch_bounds__(256) llmx_rtx_route(MfRoute a) {
+    using namespace mi50_rtx;
+    __shared__ float part[4][kRows];
+    __shared__ unsigned last;
+    const unsigned b = blockIdx.x, t = threadIdx.x, w = t / 64, lane = t % 64, nb = (unsigned)(a.nout / 2), R = a.rows;
+    // block b < nb: router rows 2b and 2b + 1, a wave a half; block nb: the row gate, a wave a quarter
+    const float4* w4 = b < nb ? (const float4*)((const float*)a.w + (unsigned long long)(2 * b + w / 2) * kIn + (w % 2) * (kIn / 2))
+                              : (const float4*)((const float*)a.gw + w * (kIn / 4));
+    const unsigned off = b < nb ? (w % 2) * (kIn / 2) : w * (kIn / 4), nl = b < nb ? 4u : 2u;   // float4 loads a lane
+    float4 wv[4];
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) wv[j] = j < nl ? w4[lane + 64 * j] : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (unsigned r = 0; r < kRows; ++r) {
+        if (r >= R) break;
+        const float4* x4 = (const float4*)(a.x + (unsigned long long)r * kIn + off);
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            if (j >= nl) break;
+            const float4 xv = x4[lane + 64 * j];
+            s = fmaf(wv[j].x, xv.x, fmaf(wv[j].y, xv.y, fmaf(wv[j].z, xv.z, fmaf(wv[j].w, xv.w, s))));
+        }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        if (lane == 0) part[w][r] = s;
+    }
+    // the twin of h, a 32-value block a half wave over the grid
+    for (unsigned long long tb = (unsigned long long)b * 8 + t / 32; tb < a.hblocks; tb += (unsigned long long)gridDim.x * 8) {
+        const int ln = t % 32;
+        const float v = a.x[tb * 32 + ln];
+        (void)twin_value<signed char, 127>(v, block_amax(v), a.hq + tb * 32 + ln, a.hd + tb, ln);
+    }
+    __syncthreads();
+    if (t < R) {
+        if (b < nb) a.scores[t * a.nout + 2 * b] = part[0][t] + part[1][t], a.scores[t * a.nout + 2 * b + 1] = part[2][t] + part[3][t];
+        else a.rg[t] = (part[0][t] + part[1][t]) + (part[2][t] + part[3][t]);
+    }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (t == 0) *a.counter = 0;
+    if (w < R) mf_route<4>(a.scores + w * a.nout, a.ids + w * a.k, a.weights + w * a.k, a.k, a.normalize);
+}

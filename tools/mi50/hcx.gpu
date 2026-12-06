@@ -71,6 +71,29 @@ __device__ inline float pair_dot(const unsigned* w, const int* xq, const float* 
     const float d1 = __half2float(__ushort_as_half((unsigned short)(w[8] >> 16)));
     return fmaf(d1 * xd[1], (float)s1, (d0 * xd[0]) * (float)s0);
 }
+// A staged pair's weights in registers, read and aligned once for every row of a launch (pair_dot's operands, the same bits).
+struct Pair {
+    int q[16];
+    float d0, d1;
+};
+__device__ inline Pair load_pair(const unsigned* w) {
+    Pair p;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p.q[i] = (int)byte_align(w[i + 1], w[i], 2);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p.q[8 + i] = (int)w[i + 9];
+    p.d0 = __half2float(__ushort_as_half((unsigned short)(w[0] & 0xffff)));
+    p.d1 = __half2float(__ushort_as_half((unsigned short)(w[8] >> 16)));
+    return p;
+}
+__device__ inline float pair_dot2(const Pair& p, const int* xq, const float* xd) {
+    int s0 = 0, s1 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s0 = dot4_i8(p.q[i], xq[i], s0);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s1 = dot4_i8(p.q[8 + i], xq[8 + i], s1);
+    return fmaf(p.d1 * xd[1], (float)s1, (p.d0 * xd[0]) * (float)s0);
+}
 __device__ inline float xsum(float v, int from) {
     for (int o = from; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
     return v;
@@ -217,11 +240,12 @@ __device__ inline void hcx(const HcEntry& a) {
         const unsigned q = lane / 16, p = lane % 16, k = k0 + q, u = u0 + k;
         const bool on = k < MAXDU && u < u1;
         const unsigned gi = on ? u / kL - g0 : 0;
+        const Pair wp = load_pair(&stage[wave][(on ? k : 0) * kDSegW + 17 * p]);
 #pragma unroll
         for (unsigned c = 0; c < C; ++c) {
             if (c >= N) break;
             float v = 0.0f;
-            if (on) v = pair_dot(&stage[wave][k * kDSegW + 17 * p], (const int*)(yq[c][gi] + 64 * p), yd[c][gi] + 2 * p);
+            if (on) v = pair_dot2(wp, (const int*)(yq[c][gi] + 64 * p), yd[c][gi] + 2 * p);
             v = xsum(v, 8);
             if (p == 0 && on) PR[c * kRow + kRDown + u] = v;   // unit u = g * L + o is down partial [g][o]
         }
@@ -283,11 +307,12 @@ __device__ inline void hcx(const HcEntry& a) {
         for (unsigned j = 0; j < kUUnitW / 64; ++j) stage[wave][lane + 64 * j] = ur[j];
         wave_lds();
         const unsigned row0 = v * kURows, ch = (row0 % kE) / kUChunk;   // row0 = h * E + d0
+        const Pair up_p = load_pair(&stage[wave][(lane / 4) * kURowW + 17 * (lane % 4)]);
 #pragma unroll
         for (unsigned c = 0; c < C; ++c) {
             if (c >= N) break;
             const unsigned r = lane / 4, p = lane % 4;
-            float v = pair_dot(&stage[wave][r * kURowW + 17 * p], (const int*)(lq[c] + 64 * p), ldd[c] + 2 * p);
+            float v = pair_dot2(up_p, (const int*)(lq[c] + 64 * p), ldd[c] + 2 * p);
             v = xsum(v, 2);
             if (p == 0) PR[c * kRow + kRGate + row0 + r] = v;
         }
