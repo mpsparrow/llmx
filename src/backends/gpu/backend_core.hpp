@@ -2152,12 +2152,12 @@ public:
         }
         return ok;
     }
-    // The pending inject and the mix after it as one launch (kernels/int16.gpu, llmx_hc_entry), on a shape whose grid of streams * dim / 1280 * low / 32 blocks is resident.
+    // The pending inject and the mix after it as one launch (kernels/int16.gpu, llmx_hc_entry), on a shape whose grid of streams * dim / kEntryGroup * low / 32 blocks is resident.
     // The scratch holds the two barrier counters first, zero between launches, then the down, square and inject partials.
-    static constexpr size_t kEntryGroup = 1280;   // kernels/int16.gpu, kEntGroup
+    static constexpr size_t kEntryGroup = 1024;   // kernels/int16.gpu, kEntGroup (mi50-qwen4: 1024 divides Qwen4's 2048-wide streams)
     bool entry_fits(size_t streams, size_t dim, size_t low, bool inj) {
         if (streams > 8 || dim % kEntryGroup || low % 64 || low > 512 || (inj && streams > low / 32 - 1)) return false;
-        const size_t nb = streams * (dim / 1280) * (low / 32);
+        const size_t nb = streams * (dim / kEntryGroup) * (low / 32);
         return nb <= UINT32_MAX && (dim / 32 + nb - 1) / nb * streams * 32 <= 512 && hc_resident(kHcEntry, (unsigned)nb) && hc_resident(kHcEntry8, (unsigned)nb);
     }
     // A call of generated rows beside prompt runs, on a shape the entry fits: each stretch of one class mixes alone, the generated rows under the entry rule and the prompt runs by the chain.
@@ -2335,7 +2335,7 @@ public:
         const float* g = f32(gate);
         unsigned st = (unsigned)streams, dm = (unsigned)dim;
         // A generated row's inject waits for the mix after it, which may take it into one launch (entry); any other operation issues it first.
-        if (rows == 1 && streams <= 8 && dim % 1280 == 0 && !as_gpu<Api>(*dst.buffer).host_ptr() && !as_gpu<Api>(*block.buffer).host_ptr() && !as_gpu<Api>(*gate.buffer).host_ptr()) {
+        if (rows == 1 && streams <= 8 && dim % kEntryGroup == 0 && !as_gpu<Api>(*dst.buffer).host_ptr() && !as_gpu<Api>(*block.buffer).host_ptr() && !as_gpu<Api>(*gate.buffer).host_ptr()) {
             // The take of the sum this inject reads joins it, so the mix after may take both.
             std::optional<TakeDesc> take;
             if (pending_ && pending_->take && !pending_->take->whole && !pending_->inject && pending_->take->out == b && pending_->take->n == dm) {

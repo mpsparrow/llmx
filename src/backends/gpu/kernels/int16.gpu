@@ -4679,7 +4679,7 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_hc_mix8(HcMix a) 
 // A generated row's hyper-connection sublayer entry as one launch (Backend::hyper_mix's rule), launched where every block is resident and the shape fits (backend_core.hpp, entry_fits) on a 64-lane wave.
 // Block b is K group b / (low / 32) and 32 down rows of it, sharing the group's 8-bit twin of y = x * norm_w; the inject, squares and HC down precede one grid barrier, then roots, low, gates, HC up and the mix.
 namespace {
-constexpr unsigned kEntGroup = 1280, kEntA = kEntGroup / kThreads, kEntPairs = kEntGroup / 64, kEntTile = 32, kEntRowsWave = kEntTile / 4, kEntJ = kEntRowsWave / 2;
+constexpr unsigned kEntGroup = 1024, kEntA = kEntGroup / kThreads, kEntPairs = kEntGroup / 64, kEntTile = 32, kEntRowsWave = kEntTile / 4, kEntJ = kEntRowsWave / 2;
 constexpr unsigned kEntCols = 8, kEntMaxStreams = 8, kEntMaxLow = 512, kEntMixRows = 512, kEntChunkRows = kEntMaxStreams * 32, kEntUpHeld = 2;
 static_assert(kEntGroup % kThreads == 0 && kEntPairs <= 32 && kThreads == 256, "a K group is whole threads and a half wave of block pairs");
 struct HcEntry {
