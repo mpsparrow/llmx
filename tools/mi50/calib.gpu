@@ -1,0 +1,71 @@
+// Calibration kernels for hcbench (mi50-qwen4): launch cost, a coalesced 2.2 MB read, and that read plus a grid barrier.
+#include "backends/gpu/kernels/port.h"
+namespace {
+struct A {
+    float* x; const float* blk; const float* gin; const float* nw; const unsigned char* down; const unsigned char* up; const float* inj;
+    float* part; float* low; float* injg; float* out; signed char* oq; float* od; unsigned* bar;
+};
+// Each wave reads its share of the down matrix's 2048 units of 1088 bytes, a dword a lane per step, and keeps a sum.
+__device__ inline float read_units(const A& a, unsigned W, unsigned gw, unsigned lane) {
+    const unsigned u0 = gw * 2048 / W, u1 = (gw + 1) * 2048 / W;
+    unsigned s = 0;
+    for (unsigned u = u0; u < u1; ++u) {
+        const unsigned* src = (const unsigned*)(a.down + (unsigned long long)(u % 256) * 8704 + (u / 256) * 1088);
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) s += src[lane + 64 * j];
+        if (lane < 16) s += src[256 + lane];
+    }
+    return (float)s;
+}
+}
+extern "C" __global__ void __launch_bounds__(256, 2) cal_empty(A a) {
+    if (threadIdx.x == 0 && blockIdx.x == 9999) a.out[0] = 1.0f;
+}
+extern "C" __global__ void __launch_bounds__(256, 2) cal_read(A a) {
+    const unsigned W = gridDim.x * 4, gw = blockIdx.x * 4 + threadIdx.x / 64;
+    const float v = read_units(a, W, gw, threadIdx.x % 64);
+    if (v == 123.0f) a.out[threadIdx.x] = v;
+}
+extern "C" __global__ void __launch_bounds__(256, 2) cal_read_bar(A a) {
+    const unsigned W = gridDim.x * 4, gw = blockIdx.x * 4 + threadIdx.x / 64;
+    const float v = read_units(a, W, gw, threadIdx.x % 64);
+    if (v == 123.0f) a.out[threadIdx.x] = v;
+    stores_sync();
+    if (threadIdx.x < 64) grid_arrive(a.bar);
+    if (threadIdx.x < 64) grid_wait(a.bar, gridDim.x);
+    acquire_sync();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(a.bar + 1, 1u) == gridDim.x - 1) { atomicExch(a.bar, 0u); atomicExch(a.bar + 1, 0u); }
+}
+// Every load of the wave issued before the first is used (the units unrolled), at 2 and 4 blocks a CU.
+namespace {
+template <unsigned MAXU>
+__device__ inline float read_upfront(const A& a, unsigned W, unsigned gw, unsigned lane) {
+    const unsigned u0 = gw * 2048 / W, u1 = (gw + 1) * 2048 / W;
+    unsigned w[MAXU][5];
+#pragma unroll
+    for (unsigned k = 0; k < MAXU; ++k) {
+        const unsigned u = u0 + k < u1 ? u0 + k : u0;
+        const unsigned* src = (const unsigned*)(a.down + (unsigned long long)(u % 256) * 8704 + (u / 256) * 1088);
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) w[k][j] = src[lane + 64 * j];
+        w[k][4] = src[256 + (lane & 15)];
+    }
+    unsigned s = 0;
+#pragma unroll
+    for (unsigned k = 0; k < MAXU; ++k)
+#pragma unroll
+        for (unsigned j = 0; j < 5; ++j) s += w[k][j];
+    return (float)s;
+}
+}
+extern "C" __global__ void __launch_bounds__(256, 2) cal_up2(A a) {
+    const unsigned W = gridDim.x * 4, gw = blockIdx.x * 4 + threadIdx.x / 64;
+    const float v = read_upfront<5>(a, W, gw, threadIdx.x % 64);
+    if (v == 123.0f) a.out[threadIdx.x] = v;
+}
+extern "C" __global__ void __launch_bounds__(256, 4) cal_up4(A a) {
+    const unsigned W = gridDim.x * 4, gw = blockIdx.x * 4 + threadIdx.x / 64;
+    const float v = read_upfront<3>(a, W, gw, threadIdx.x % 64);
+    if (v == 123.0f) a.out[threadIdx.x] = v;
+}
