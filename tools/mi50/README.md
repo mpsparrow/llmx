@@ -68,6 +68,10 @@ MTP drafting on and off, and tool calls through Open WebUI.
   takes 1366 us. A layer's state is 2 MB read + 2 MB written; its pure copy in this layout takes 12.7 us a layer (`cal_state_copy`).
 - **Per-row state checkpoints in the verify pass instead of a rerun** (not built): writing 3 more states a verify (~180 MB in this
   layout at ~300 GB/s) costs about what the delta-rule rerun costs (~0.6 ms a cycle); only the saved inputs' copies (~0.38 ms) would go.
+- **The next decode pass recorded before the host has the token** (llmx's fed decode, `Scheduler::form_fed` / `Model::step_ahead`):
+  not possible for this model. `Model::feeds()` refuses a model with lookup layers: each pass's engram rows are found by hashing
+  the token ids on the host and read from the 20.7 GB table in host memory (`--lookup-storage file`), which cannot sit beside the
+  23.6 GB of weights in 32 GB. The ~180 us a token between a pass's argmax and the next pass's first kernel is that round trip.
 - **GSQ-RCO IQ3_XXS model.** +2% perplexity, 62 vs 65 tok/s in llama.cpp, and llmx faults on the file (upstream's too).
 
 | decode sparse attention on 64-id splits (calls of at most 16 rows; prompts keep 256) | Qwen4's 16 heads x 9 splits were 144 blocks of per-slot load chains: once ~250 tokens are generated (attention reads them all, the prompt through its selection) 56 + 5 us a layer -> 27 + 11 us; tg400 after a 512 prompt 113.8 -> 115.1 tok/s, tg128 -0.3% |
