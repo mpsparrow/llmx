@@ -9,7 +9,7 @@ the VM. A build directory under `src/` (`build.sh build72`) holds one binary; `r
 | `tg.sh <dir>` | pp512 / tg128 plain bench |
 | `ppl.sh <dir>` | decode-path perplexity, 4 x 1024 tokens (5.61 +- 0.02; routing makes any change of sum order move it) |
 | `spec.sh <dir>` (`DM`) | greedy text with drafting off and on must be identical |
-| `gen.sh <dir>` | deterministic drafted decode (greedy, draft 3) |
+| `gen.sh <dir> [env]` | deterministic drafted decode (greedy, draft 3, `LLMX_DRAFT_VOCAB=65536` unless env given; `LLMX_ENV2` adds one more) |
 | `validate.sh <dir> [serve-only]` | all of the above plus the serving benchmark |
 | `prof.sh <dir> [n]` (`P`, `KV`, `LLMX_ENV`) | rocprofv3 kernel stats and trace of a plain bench |
 | `profgen.sh`, `profserve.sh` | the same for a drafted generate and for the server over one request |

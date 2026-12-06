@@ -4481,6 +4481,141 @@ __device__ void gated_delta_rule(float* o, const float* u, const float* alpha, c
 LLMX_DELTA_RULE(llmx_gated_delta_rule, 16)
 LLMX_DELTA_RULE(llmx_gated_delta_rule_short, 4)
 
+// mi50-qwen4: the short build (a decode replay, at most 8 rows a view) with a lane holding 4 adjacent V columns, 64 threads a block
+// (8 parts x 8 column groups = 32 columns, the blocks llmx_gated_delta_rule_short takes): the state moves in 16-byte loads and
+// stores, where a lane of one column moved it 4 bytes at a time (32-byte runs; 30 us a layer's replay on gfx906). A column's
+// arithmetic is the short build's, its rows split over the same 8 parts and summed by the same lanes8, so the same bits.
+extern "C" __global__ void __launch_bounds__(64) llmx_gated_delta_rule_short_v4(float* o, const float* u, const float* alpha, const float* bb, const float* a, const float* dt_bias,
+                                                                               float* st, const unsigned* tab, unsigned C, unsigned k_heads, unsigned v_heads, unsigned k_dim,
+                                                                               unsigned v_dim, unsigned long long slot, unsigned blocks, float scale, float eps) {
+    constexpr unsigned kTb = 4, kRows = 16, P = 4, kT = 64, kVs = kTb * 32u / kT;
+    typedef float v4f __attribute__((ext_vector_type(4)));
+    __shared__ float kn[kTb][128], qn[kTb][128], vs[kTb][32], betas[kTb], decays[kTb];
+    const unsigned wg = blockIdx.x, per_view = v_heads * blocks;
+    const unsigned v = wg / per_view, rest = wg - v * per_view, j = rest / blocks, blk = rest - j * blocks;
+    const unsigned lid = threadIdx.x, part = lid & 7u, cg = lid >> 3u, c = blk * 32u + cg * P;
+    const bool col = c < v_dim;
+    const unsigned qk = k_heads * k_dim, kh = j % k_heads;
+    const unsigned row0 = tab[1 + 5 * v], nq = tab[2 + 5 * v];
+    const bool fresh = tab[3 + 5 * v] == 0u;
+    const unsigned long long matrix = (unsigned long long)j * k_dim * v_dim + c;
+    const unsigned long long src = tab[4 + 5 * v] * slot + matrix, dst = tab[5 + 5 * v] * slot + matrix;
+    float s[P][kRows], m[P];
+    const unsigned g = lid >> 3u, tok = g >> 1u;
+    const bool is_k = (g & 1u) != 0u;
+    bool have_m = false;
+    for (unsigned t0 = 0; t0 < nq; t0 += kTb) {
+        const unsigned n = nq - t0 < kTb ? nq - t0 : kTb;
+        float x[kRows], vx[kVs], gb = 0.0f, ga = 0.0f;
+        if (tok < n) {
+            const unsigned long long in0 = (unsigned long long)(row0 + t0 + tok) * C + (is_k ? qk : 0u) + kh * k_dim;
+#pragma unroll
+            for (unsigned ii = 0; ii < kRows; ++ii) x[ii] = u[in0 + part + 8u * ii];
+        }
+        if (lid < n) {
+            const unsigned long long r = row0 + t0 + lid;
+            gb = bb[r * v_heads + j];
+            ga = alpha[r * v_heads + j];
+        }
+#pragma unroll
+        for (unsigned q = 0; q < kVs; ++q) {
+            const unsigned idx = lid + kT * q, t = idx >> 5u, cc = blk * 32u + (idx & 31u);
+            vx[q] = t < n && cc < v_dim ? u[(unsigned long long)(row0 + t0 + t) * C + 2u * qk + j * v_dim + cc] : 0.0f;
+        }
+        if (t0 == 0) {   // the state behind the first stage's loads, before its barrier
+#pragma unroll
+            for (unsigned ii = 0; ii < kRows; ++ii) {
+                const v4f q = col && !fresh ? *(const v4f*)&st[src + (unsigned long long)(part + 8u * ii) * v_dim] : v4f{0.0f, 0.0f, 0.0f, 0.0f};
+                s[0][ii] = q.x, s[1][ii] = q.y, s[2][ii] = q.z, s[3][ii] = q.w;
+            }
+        }
+        if (tok < n) {
+            float ss = 0.0f;
+#pragma unroll
+            for (unsigned ii = 0; ii < kRows; ++ii) ss = fmaf(x[ii], x[ii], ss);
+            const float inv = 1.0f / sqrtf(lanes8(ss) + eps);
+#pragma unroll
+            for (unsigned ii = 0; ii < kRows; ++ii) {
+                const float nv = x[ii] * inv;
+                if (is_k) kn[tok][part + 8u * ii] = nv;
+                else qn[tok][part + 8u * ii] = nv * scale;
+            }
+        }
+        if (lid < n) {
+            const float beta = 1.0f / (1.0f + expf(-gb));
+            const float xg = ga + dt_bias[j];
+            const float sp = xg > 20.0f ? xg : log1p_of(expf(xg));
+            const float decay = expf(a[j] * sp);
+            betas[lid] = beta;
+            decays[lid] = decay < 1.17549435e-38f ? 0.0f : decay;
+        }
+#pragma unroll
+        for (unsigned q = 0; q < kVs; ++q)
+            if (((lid + kT * q) >> 5u) < n) vs[(lid + kT * q) >> 5u][(lid + kT * q) & 31u] = vx[q];
+        __syncthreads();
+        if (col) {
+            float kc[kRows];
+            if (!have_m) {
+                const float decay = decays[0];
+#pragma unroll
+                for (unsigned ii = 0; ii < kRows; ++ii) kc[ii] = kn[0][part + 8u * ii];
+#pragma unroll
+                for (unsigned k = 0; k < P; ++k) {
+                    float mp = 0.0f;
+#pragma unroll
+                    for (unsigned ii = 0; ii < kRows; ++ii) {
+                        s[k][ii] = s[k][ii] * decay;
+                        mp = fmaf(s[k][ii], kc[ii], mp);
+                    }
+                    m[k] = lanes8(mp);
+                }
+                have_m = true;
+            }
+            for (unsigned t = 0; t < n; ++t) {
+                const unsigned long long r = row0 + t0 + t;
+                const bool next = t + 1u < n;
+                float kn1[kRows];
+                if (next) {
+#pragma unroll
+                    for (unsigned ii = 0; ii < kRows; ++ii) kn1[ii] = kn[t + 1u][part + 8u * ii];
+                }
+#pragma unroll
+                for (unsigned k = 0; k < P; ++k) {
+                    const float d = betas[t] * (vs[t][cg * P + k] + -m[k]);
+                    float op = 0.0f;
+#pragma unroll
+                    for (unsigned ii = 0; ii < kRows; ++ii) {
+                        s[k][ii] = fmaf(kc[ii], d, s[k][ii]);
+                        op = fmaf(s[k][ii], qn[t][part + 8u * ii], op);
+                    }
+                    float np = 0.0f;
+                    if (next) {
+                        const float decay = decays[t + 1u];
+#pragma unroll
+                        for (unsigned ii = 0; ii < kRows; ++ii) {
+                            s[k][ii] = s[k][ii] * decay;
+                            np = fmaf(s[k][ii], kn1[ii], np);
+                        }
+                    }
+                    const float res = lanes8(op);
+                    if (next) m[k] = lanes8(np);
+                    if (part == 0u) o[r * v_heads * v_dim + j * v_dim + c + k] = res;
+                }
+                if (next) {
+#pragma unroll
+                    for (unsigned ii = 0; ii < kRows; ++ii) kc[ii] = kn1[ii];
+                }
+            }
+            have_m = false;
+        }
+        __syncthreads();
+    }
+    if (col) {
+#pragma unroll
+        for (unsigned ii = 0; ii < kRows; ++ii) *(v4f*)&st[dst + (unsigned long long)(part + 8u * ii) * v_dim] = v4f{s[0][ii], s[1][ii], s[2][ii], s[3][ii]};
+    }
+}
+
 // The Flash-Next stream ops (backend.hpp), each at its Vulkan kernel's op boundary and in its order, every value a function of its own row.
 
 // A block a (row, group) and slice of rows: the group's RMS norm against its own weights, each thread's squares in order, then block_sum's tree; every slice repeats the whole reduction, so a group's bits do not depend on its slices.
