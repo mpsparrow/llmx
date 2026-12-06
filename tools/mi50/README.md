@@ -13,6 +13,7 @@ MTP drafting on and off, and tool calls through Open WebUI.
 | `calib.gpu` | calibration kernels: launch cost, a coalesced read of 2.2 MB, with and without a grid barrier |
 | `moebench.cpp` + `moek.gpu` + `mi50_k45.h` | an MoE step's routed gate/up rows (8 experts x 1024 x 2048, Q4_K / Q5_K) against a CPU dequantization; `MOE_SPREAD=1` reads 8 random experts of 256 |
 | `headbench.cpp` + `headk.gpu` | Q6_K rows at 2048 wide against the int8 twin (the LM head's 248320 rows): time, a CPU check, and `HB_BITS` (every column of an N-column run against the 1-column kernel, bit for bit) |
+| `attn.sh`, `segs.py`, `gaps.py`, `kdiff.py` | rocprofv3 trace tools: sparse attention by generated tokens; a drafted run split into plain / draft / verify passes; gaps between kernels; two traces' kernels a pass side by side |
 | `routebench.cpp` | the fused step's route launch (MfRoute) at 256 experts x 2048, F32, top-8: times kernels and compares their picks; `RT_ROWS` |
 | `hc_exp.gpu`, `hcx_v1.gpu`, `hcx_v2.gpu` | earlier hc kernel versions, kept for the measurements below |
 
@@ -43,7 +44,14 @@ MTP drafting on and off, and tool calls through Open WebUI.
   group form (`mi50_k45.h`: 32 lanes a row, a lane a 32-byte nibble group with its header, no LDS): 24.8 us under rocprofv3 in
   the harness, 27 us in the model routed-only but 33 with the shared expert's 16 heavy blocks, against llmx's 28.5. A load-only
   kernel of the same pattern needs ~20 us, so a perfect kernel saves ~0.3 ms a token. Removed from the engine (the header lives here for moebench).
+- **MoE down, Q6_K at ff 512, on the head's lane layout** (a 16-lane team a row, five loads a lane a task instead of lane_row's
+  36, every task's loads issued first): the same 30 us a call in the model (rows matched lane_row's to the last digit). The step's
+  256 blocks are one resident round, so a call is one block's chain (stage the twin, load, reduce, combine), not load issue.
+- **Sparse attention: each stream's slots loaded 4 at a time** (same order and bits): 56 -> 88 us at the ceiling (registers, occupancy).
+  **The grouped build (`_g4`, 4 heads share K/V) for one row**: 60-88 us. **The merge's max by a wave and its loads 8 splits ahead**: 10.6 us either way.
 - **GSQ-RCO IQ3_XXS model.** +2% perplexity, 62 vs 65 tok/s in llama.cpp, and llmx faults on the file (upstream's too).
+
+| decode sparse attention on 64-id splits (calls of at most 16 rows; prompts keep 256) | Qwen4's 16 heads x 9 splits were 144 blocks of per-slot load chains: once ~250 tokens are generated (attention reads them all, the prompt through its selection) 56 + 5 us a layer -> 27 + 11 us; tg400 after a 512 prompt 113.8 -> 115.1 tok/s, tg128 -0.3% |
 
 ## Where a drafted cycle goes (rocprofv3 trace split at head calls, `segs.py`, 2026-12-06)
 
@@ -62,6 +70,10 @@ is its cap. `llmx generate` uses the plain rest rule instead, which drafts at a 
 
 ## Lessons
 
+- Decode-path perplexity moves ~0.01-0.02 with any change of summation order: top-8 routing is discrete, so a last-bit change of
+  a score near a tie picks another expert. Gate at 5.61 +- 0.02 and check a suspicious shift row by row (printf in a debug build).
+- Bench decode after a short prompt hides attention: its cost grows with generated tokens to a ceiling at ~250 (attn.sh), where
+  chat replies live. The server's own log line (`request: ... tok/s, ms a pass`) is the serving number; counting SSE chunks undercounts.
 - Compare like for like: rocprofv3 kernel durations of both kernels under the same conditions; back-to-back averages flatter.
 - A wave's loads return in issue order: issue what the first computation needs first.
 - `__syncthreads` waits for every outstanding load; `lds_sync` (port.h) waits for LDS only.

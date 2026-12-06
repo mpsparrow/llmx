@@ -3949,7 +3949,7 @@ public:
         int ratio = n_head / n_head_kv, bt = (int)kBlockTokens, kh = s.k_type() == KVType::f16, vh = s.v_type() == KVType::f16, stride = (int)slots, ng = (int)groups;
         float scale = 1.0f / std::sqrt((float)head_dim);
         if (head_dim == 128 || head_dim == 256) {
-            const size_t ids_per = sparse_split_ids(slots);
+            const size_t ids_per = sparse_split_ids(slots, rows);
             int chunk = (int)ids_per, nsplit = (int)((slots + ids_per - 1) / ids_per);
             const size_t need = attention_parts_bytes(rows, (size_t)n_head, (size_t)nsplit, (size_t)head_dim);
             if (nsplit > 1 && (!parts_ || parts_->size() < need)) parts_ = alloc(need, Memory::device);
@@ -4846,8 +4846,13 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         return std::min(most, std::max<size_t>(1, (longest + chunk - 1) / chunk));
     }
     // A sparse row's slots a split, doubled from the profile's until the splits fit a block.
-    size_t sparse_split_ids(size_t slots) const {
-        size_t ids_per = std::max<size_t>(1, dev_.profile.sparse_split_ids);
+    // mi50-qwen4: a call of at most kDecodeSparseRows rows (a decode row, an MTP verify window) takes kDecodeSparseIds: Qwen4's 16
+    // heads at 9 splits of 256 are 144 blocks, whose per-slot load chains ran 56 us a layer once ~250 tokens were generated
+    // (tools/mi50, attn.sh); 33 splits of 64 run 27 us plus a 10 us merge. Every such call takes the same splits, so a row keeps its
+    // bits in every verify window; a prompt's calls keep the profile's 256, where more splits slowed the grouped build.
+    static constexpr size_t kDecodeSparseRows = 16, kDecodeSparseIds = 64;
+    size_t sparse_split_ids(size_t slots, size_t rows) const {
+        size_t ids_per = std::max<size_t>(1, rows <= kDecodeSparseRows ? kDecodeSparseIds : dev_.profile.sparse_split_ids);
         while ((slots + ids_per - 1) / ids_per > kThreads) ids_per *= 2;
         return ids_per;
     }
@@ -4924,7 +4929,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
             if (D == 256 && w.context >= dev_.profile.gated_shared_from) parts = std::max(parts, gated_shared_bytes(H));
         }
         if (w.sparse_ids && H) {
-            const size_t ids_per = sparse_split_ids(w.sparse_ids);
+            const size_t ids_per = sparse_split_ids(w.sparse_ids, R);
             parts = std::max(parts, attention_parts_bytes(R, H, vec ? (w.sparse_ids + ids_per - 1) / ids_per : kChunks, D));
         }
         if (w.relative_attention && H) {
