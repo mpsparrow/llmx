@@ -608,7 +608,9 @@ public:
             const size_t inner = size_t(c.v_heads) * size_t(c.v_dim), channels = 2 * size_t(c.k_heads) * size_t(c.k_dim) + inner;
             w.heads = size_t(c.n_head);
             w.head_dim = size_t(c.head_dim);
-            w.dense_attention = true;
+            // mi50-qwen4: only an MTP block without compression attends densely (dense_kind); every other attention layer is QSA, whose prompt rows
+            // take the causal tile or the sparse splits, so the dense rows' partials (rows x heads x 64 splits, 1 MiB a prompt row) are not reserved.
+            w.dense_attention = c.n_nextn && !c.nextn_compress_ratio;
             w.sparse_ids = size_t(c.indexer_budget) + size_t(std::max(c.indexer_compress_ratio, c.nextn_compress_ratio)) - 1;
             const int least = c.nextn_compress_ratio > 1 ? std::min(c.indexer_compress_ratio, c.nextn_compress_ratio) : c.indexer_compress_ratio;
             w.index_compression = size_t(std::max(least, 1));

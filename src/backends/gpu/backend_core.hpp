@@ -5260,6 +5260,9 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         if (w.sparse_ids && H) {
             const size_t ids_per = sparse_split_ids(w.sparse_ids, R);
             parts = std::max(parts, attention_parts_bytes(R, H, vec ? (w.sparse_ids + ids_per - 1) / ids_per : kChunks, D));
+            // mi50-qwen4: a decode call's rows split finer (kDecodeSparseIds), which the pass's rows alone may not bound.
+            const size_t few = std::min(R, kDecodeSparseRows), few_per = sparse_split_ids(w.sparse_ids, few);
+            parts = std::max(parts, attention_parts_bytes(few, H, vec ? (w.sparse_ids + few_per - 1) / few_per : kChunks, D));
         }
         if (w.relative_attention && H) {
             const size_t most = gpu_shape::rel_parts(u32(std::min<size_t>(w.context, UINT32_MAX)));
