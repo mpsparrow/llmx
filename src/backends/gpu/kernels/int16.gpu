@@ -61,6 +61,16 @@ __device__ inline Row row_of(const RowCall& c, unsigned long long o, unsigned lo
     const float* f = (const float*)pick((unsigned long long)c.f[0], (unsigned long long)c.f[1], (unsigned long long)c.f[2]);
     return {w + local * row_bytes, y + local, pick(c.nout[0], c.nout[1], c.nout[2]), f};
 }
+// row_of on tile copies (llmx_q4_k_tile8_pack): a projection's row is record row % 8 of its 8-row tile, `rec` bytes each, and `row_bytes` a row's records.
+__device__ inline Row row_of_tile8(const RowCall& c, unsigned long long o, unsigned long long row_bytes, unsigned long long rec) {
+    const bool p1 = c.nproj > 1 && o >= c.start[0], p2 = c.nproj > 2 && o >= c.start[1];
+    const auto pick = [&](unsigned long long a, unsigned long long b, unsigned long long d) { return a + (p1 ? b - a : 0) + (p2 ? d - b : 0); };
+    const unsigned long long local = o - pick(0, c.start[0], c.start[1]);
+    const unsigned char* w = (const unsigned char*)(const GPU_GLOBAL_SPACE unsigned char*)pick((unsigned long long)c.w[0], (unsigned long long)c.w[1], (unsigned long long)c.w[2]);
+    float* y = (float*)(GPU_GLOBAL_SPACE float*)pick((unsigned long long)c.y[0], (unsigned long long)c.y[1], (unsigned long long)c.y[2]);
+    const float* f = (const float*)pick((unsigned long long)c.f[0], (unsigned long long)c.f[1], (unsigned long long)c.f[2]);
+    return {w + (local & ~7ull) * row_bytes + (local & 7) * rec, y + local, pick(c.nout[0], c.nout[1], c.nout[2]), f};
+}
 
 // A row build's columns: column c reads twin column x(c) and writes output column y(c), c itself for a plain call.
 struct Cols {
@@ -1907,6 +1917,27 @@ template <bool Q5> struct K45Lane {
         dmin = __half2float(__ushort_as_half((unsigned short)(dm >> 16))) * (float)mv;
     }
 };
+// Q4_K's lane on a tile copy's record (llmx_q4_k_tile8_pack): the d and dmin word, the chunk's word of decoded scales and mins and the lane's 16 quant bytes.
+struct K4T8Lane {
+    static constexpr int lanes = 8, segments = 2, values = 16, bytes = 148, tile = 8;
+    unsigned dm, sm, q[4];
+    __device__ void load(const unsigned char* b, unsigned t) {
+        dm = *(const unsigned*)b, sm = *(const unsigned*)(b + 4 + 4 * (t >> 1));
+        const QWords<4> qw = *(const QWords<4>*)(b + 20 + 16 * t);
+        q[0] = qw.x, q[1] = qw.y, q[2] = qw.z, q[3] = qw.w;
+    }
+    __device__ static unsigned xblock(unsigned t, int s) { return 2 * (t >> 1) + s; }
+    __device__ static unsigned xoff(unsigned t, int) { return 16 * (t & 1); }
+    __device__ void decode(unsigned, int s, unsigned (&v)[4], float& ds, float& dmin) const {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = (q[i] >> (4 * s)) & 0x0F0F0F0Fu;
+        ds = __half2float(__ushort_as_half((unsigned short)(dm & 0xffff))) * (float)((sm >> (8 * s)) & 0xff);
+        dmin = __half2float(__ushort_as_half((unsigned short)(dm >> 16))) * (float)((sm >> (16 + 8 * s)) & 0xff);
+    }
+};
+// A reader's block bytes and the rows its blocks interleave: the type's own rows, or a tile copy's records, `tile` rows side by side a block.
+template <typename KT, typename L, typename = void> struct LaneBlock { static constexpr int bytes = KT::bytes, tile = 1; };
+template <typename KT, typename L> struct LaneBlock<KT, L, decltype((void)L::tile)> { static constexpr int bytes = L::bytes, tile = L::tile; };
 // Q6_K: sixteen lanes a block, lane t the 16 values of half t % 2 of 32-value block t / 2, which share one sub-scale; the block is 2-byte aligned, so its words come as 16-bit loads.
 struct Q6KLane {
     static constexpr int lanes = 16, segments = 1, values = 16;
@@ -2116,6 +2147,27 @@ template <bool Q5> struct K45Raw {
 };
 template <> struct KRaw<rq::Q4_K> : K45Raw<false> { static constexpr int offset = 0, halves = 1; using Lane = K45Lane<false>; };
 template <> struct KRaw<rq::Q5_K> : K45Raw<true> { static constexpr int offset = 0, halves = 1; using Lane = K45Lane<true>; };
+// Q4_K's tile words on a tile copy's record (llmx_q4_k_tile8_pack): the d and dmin word, the chunk's decoded scales and mins and the part's eight quant bytes.
+struct K4T8Raw {
+    static constexpr int bytes = 148, tile = 8;
+    unsigned dm, sm, q[2];
+    __device__ void load(const WBased& b, unsigned sub, unsigned part) {
+        unsigned w[1];
+        b.get(0, 0, w);
+        dm = w[0];
+        b.get(4 + 4 * (sub >> 1), 0, w);
+        sm = w[0];
+        b.get(20 + 32 * (sub >> 1), 8 * part, q);
+    }
+    __device__ void pair(const K4T8Raw& e, const WBased&, unsigned, unsigned) { *this = e; }
+    __device__ void decode(unsigned sub, unsigned, unsigned (&v)[2], float& ds, float& dmin) const {
+        const unsigned s = sub & 1;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) v[i] = (q[i] >> (4 * s)) & 0x0F0F0F0Fu;
+        ds = __half2float(__ushort_as_half((unsigned short)(dm & 0xffff))) * (float)((sm >> (8 * s)) & 0xff);
+        dmin = __half2float(__ushort_as_half((unsigned short)(dm >> 16))) * (float)((sm >> (16 + 8 * s)) & 0xff);
+    }
+};
 // Q6_K: a 210-byte block is 2-byte aligned only, so its words come as 16-bit loads: the lane's eight low-nibble bytes and eight high-bit bytes, its 16 values' sub-scale and the block's scale.
 // Its scale changes every 16 values, so the tile takes a sub-block as two halves of two parts, each with its own scale and term.
 template <> struct KRaw<rq::Q6_K> {
@@ -2842,13 +2894,18 @@ __device__ void k_rows(const RowCall& rc, const QT* q, const float* dx, unsigned
     constexpr int ONES = sizeof(QT) == 2 ? 0x00010001 : 0x01010101;
     const int lanes = warpSize, lane = threadIdx.x % lanes;
     const unsigned cl = rc.cluster, sl = lane & (cl - 1), groups = lanes / cl;
-    const unsigned long long blocks = nin / 32, kblocks = nin / KT::values, units = kblocks * L::lanes, row_bytes = kblocks * KT::bytes;
+    constexpr int LB = LaneBlock<KT, L>::bytes, LT = LaneBlock<KT, L>::tile;
+    const unsigned long long blocks = nin / 32, kblocks = nin / KT::values, units = kblocks * L::lanes, row_bytes = kblocks * LB;
     const unsigned long long waves = (unsigned long long)gridDim.x * (kThreads / lanes), wave = (unsigned long long)blockIdx.x * (kThreads / lanes) + threadIdx.x / lanes;
     for (unsigned long long base = R * groups * wave; base < rc.total; base += R * groups * waves) {
         const unsigned long long o = base + R * (lane / cl);
         Row r[R];
 #pragma unroll
-        for (int j = 0; j < R; ++j) r[j] = row_of(rc, o + j < rc.total ? o + j : rc.total - 1, row_bytes);
+        for (int j = 0; j < R; ++j) {
+            const unsigned long long oj = o + j < rc.total ? o + j : rc.total - 1;
+            if constexpr (LT > 1) r[j] = row_of_tile8(rc, oj, row_bytes, LB);
+            else r[j] = row_of(rc, oj, row_bytes);
+        }
         constexpr int CH = LaneChains<L>::n;
         static_assert(CH == 1 || (CH == 2 && KNoMin<KT>::value), "two chains split the words of a type without a min");
         float acc[R][C], acc2[R][C];
@@ -2861,7 +2918,7 @@ __device__ void k_rows(const RowCall& rc, const QT* q, const float* dx, unsigned
             const unsigned t = (unsigned)(u % L::lanes);
             L raw[R];
 #pragma unroll
-            for (int j = 0; j < R; ++j) raw[j].load(r[j].w + kb * KT::bytes, t);
+            for (int j = 0; j < R; ++j) raw[j].load(r[j].w + kb * (LB * LT), t);
 #pragma unroll
             for (int s = 0; s < L::segments; ++s) {
                 int ww[R][NW];
@@ -3012,10 +3069,10 @@ __device__ void k_tile(const TileCall& c, const QT* q, const float* dx, const Ti
     if constexpr (sizeof(QT) == 1 && (KRaw<KT>::halves == 1 || KRaw<KT>::offset != 0)) k_mma<KT, ROUTED, ROWS, OUTS>(c, q, dx, tg);
     else k_vec<KT, QT, ROUTED, ROWS>(c, q, dx, tg);
 }
-#define LLMX_KVEC template <typename KT, typename QT, bool ROUTED, int ROWS> __device__ void k_vec(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg)
+#define LLMX_KVEC template <typename KT, typename QT, bool ROUTED, int ROWS, typename RAW = KRaw<KT>> __device__ void k_vec(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg)
 #else
 // Without tensor cores k_tile is the vector body itself, with no call between, so the HIP builds keep their code objects.
-#define LLMX_KVEC template <typename KT, typename QT, bool ROUTED = false, int ROWS = kTileRows, int COLUMNS = 4> __device__ void k_tile(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg = TileGroups{})
+#define LLMX_KVEC template <typename KT, typename QT, bool ROUTED = false, int ROWS = kTileRows, int COLUMNS = 4, typename RAW = KRaw<KT>> __device__ void k_tile(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg = TileGroups{})
 #endif
 
 // One copy of each field serves all three Q4_K group sizes. Three copies leave room for only one block per MI50 compute unit.
@@ -3045,7 +3102,10 @@ LLMX_KVEC {
     constexpr bool small_group = false;
 #endif
     const unsigned* ent = ROUTED ? tg.tab + tg.order0 + tg.tab[4 * gi + 1] : nullptr;
-    const unsigned long long blocks = nin / 32, row_bytes = nin / KT::values * KT::bytes;
+    // RAW reads the type's own rows or, for Q4_K, a tile copy's records, LT rows side by side a block of LB bytes each (LaneBlock).
+    constexpr int LB = LaneBlock<KT, RAW>::bytes, LT = LaneBlock<KT, RAW>::tile;
+    static_assert(LT == 1 || (KBased<KT>::value && !ROUTED && OUTS % LT == 0), "a tile copy is read through the based form, whole tiles a workgroup");
+    const unsigned long long blocks = nin / 32, row_bytes = nin / KT::values * LB;
     __shared__ float local_wd[STEP][H][OUTS], local_wm[STEP][H][OUTS], local_xd[STEP][ROWS];
     auto& wd = small_group ? group_field<decltype(local_wd), 0>() : local_wd;
     auto& wm = small_group ? group_field<decltype(local_wm), 1>() : local_wm;
@@ -3093,8 +3153,8 @@ LLMX_KVEC {
     // The based form: the workgroup's first row as a uniform base and the lane's row as a 32-bit offset, row o0 past nout.
     constexpr bool BASED = KBased<KT>::value;
     const gpu_based wb = gpu_base(c.w[pi] + (ROUTED ? tg.tab[4 * gi] * tg.stride[pi] : 0) + o0 * row_bytes);
-    const unsigned wlo = o < nout ? (unsigned)(wr * row_bytes) : 0u;
-    KRaw<KT> raw[STEP];
+    const unsigned wlo = o < nout ? (unsigned)(wr / LT * LT * row_bytes + wr % LT * LB) : 0u;
+    RAW raw[STEP];
     bool xok[STEP];
     // The 8-bit MXFP4 step: thread t stages block t % 4 of row t / 4 whole, from one 16-byte and one 4-byte load (StreamWords) rather than sixteen scattered words, into the same slots.
     constexpr bool WHOLE = sizeof(QT) == 1 && __is_same(KT, rq::MXFP4);
@@ -3115,7 +3175,7 @@ LLMX_KVEC {
             xok[s] = k < kend && b < nrows;
             const unsigned long long kk = k < kend ? k : 0;
             const auto src = [&] {
-                if constexpr (BASED) return WBased{wb, (unsigned)(kk / (KT::values / 32) * KT::bytes), wlo};
+                if constexpr (BASED) return WBased{wb, (unsigned)(kk / (KT::values / 32) * (LB * LT)), wlo};
                 else return wrow + (kk / (KT::values / 32)) * KT::bytes;
             }();
             // A part's blocks start and end even (split_blocks, or a whole row of nin / 32) and a step is even, so an odd s is the second sub-block of s - 1's block.
@@ -4439,7 +4499,26 @@ LLMX_GROUPED(llmx_q8_0_routed8_g8, signed char, 8, q8_0_rows<8, signed char, 2, 
 LLMX_GROUPED(llmx_q8_0_routed_half8_g2, signed char, 2, q8_0_rows_half<2, 2, 2, EntryCols<2>>)
 LLMX_GROUPED(llmx_q8_0_routed_half8_g4, signed char, 4, q8_0_rows_half<4, 2, 4, EntryCols<4>>)
 LLMX_GROUPED(llmx_q8_0_routed_half8_g8, signed char, 8, q8_0_rows_half<8, 2, 4, EntryCols<8>>)
-#define LLMX_KTYPE(t, KT, form)                            \
+// A type's 8-bit tile and routed tile, plain or, fetched, reading their own code into L2 first, each thread one 64 B line up to a stop function after the kernel.
+// A prompt pass finds a Q4_K tile's code cold behind the other tile kernels and the weights streamed since its last call (docs/src/backends-gpu.md, Code prefetch).
+#define LLMX_TILE_FETCH(stop) GPU_CODE_PREFETCH_TO(stop, blockIdx.x + gridDim.x * blockIdx.y + gridDim.x * gridDim.y * threadIdx.x, 1024u)
+#define LLMX_TILE8_plain(t, KT) LLMX_KTILE(llmx_##t##_tile8, KT, signed char, LLMX_TILE8_BOUNDS(tile8_blocks<KT>()))
+#define LLMX_RTILE8_plain(t, KT) LLMX_KTILE_ROUTED(llmx_##t##_routed_tile8, KT, signed char, kTileRows)
+#define LLMX_TILE8_fetched(t, KT) \
+    extern "C" __global__ void LLMX_TILE8_BOUNDS(tile8_blocks<KT>()) llmx_##t##_tile8(LLMX_GRID_CONST TileCall c, const signed char* q, const float* dx) { \
+        const unsigned pf = LLMX_TILE_FETCH(llmx_##t##_tile8_stop); \
+        k_tile<KT, signed char>(c, q, dx); \
+        code_keep(pf); \
+    } \
+    GPU_CODE_STOP(llmx_##t##_tile8_stop)
+#define LLMX_RTILE8_fetched(t, KT) \
+    extern "C" __global__ void __launch_bounds__(kThreads) llmx_##t##_routed_tile8(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { \
+        const unsigned pf = LLMX_TILE_FETCH(llmx_##t##_routed_tile8_stop); \
+        k_tile<KT, signed char, true, kTileRows>(c, q, dx, g); \
+        code_keep(pf); \
+    } \
+    GPU_CODE_STOP(llmx_##t##_routed_tile8_stop)
+#define LLMX_KTYPE(t, KT, form, fetch)                            \
     LLMX_KROWS(llmx_##t##_rows16_1, KT, 1, short, 1, KRaw<KT>::Lane) \
     LLMX_KROWS(llmx_##t##_rows16_2, KT, 2, short, 2, KRaw<KT>::Lane) \
     LLMX_KROWS(llmx_##t##_rows16_4, KT, 4, short, 4, KRaw<KT>::Lane) \
@@ -4451,7 +4530,7 @@ LLMX_GROUPED(llmx_q8_0_routed_half8_g8, signed char, 8, q8_0_rows_half<8, 2, 4, 
     LLMX_KROWS(llmx_##t##_rows8_8, KT, 8, signed char, 4, KRaw<KT>::Lane) \
     LLMX_KROWS(llmx_##t##_rows8_16, KT, 16, signed char, 4, KRaw<KT>::Lane) \
     LLMX_KTILE(llmx_##t##_tile16, KT, short, __launch_bounds__(kThreads)) \
-    LLMX_KTILE(llmx_##t##_tile8, KT, signed char, LLMX_TILE8_BOUNDS(tile8_blocks<KT>())) \
+    LLMX_TILE8_##fetch(t, KT) \
     LLMX_ROUTED(llmx_##t##_routed16, short, k_rows<KT, 1, short, 2, 1>) \
     LLMX_ROUTED(llmx_##t##_routed8, signed char, k_rows<KT, 1, signed char, 2, 1>)                      \
     LLMX_GROUPED(llmx_##t##_routed16_g2, short, 2, k_rows<KT, 2, short, 2, 2, EntryCols<2>>)            \
@@ -4461,7 +4540,7 @@ LLMX_GROUPED(llmx_q8_0_routed_half8_g8, signed char, 8, q8_0_rows_half<8, 2, 4, 
     LLMX_GROUPED(llmx_##t##_routed8_g4, signed char, 4, k_rows<KT, 4, signed char, 2, 4, EntryCols<4>>) \
     LLMX_GROUPED(llmx_##t##_routed8_g8, signed char, 8, k_rows<KT, 8, signed char, 2, G8Step<KT>::n, EntryCols<8>>) \
     LLMX_KTILE_ROUTED(llmx_##t##_routed_tile16, KT, short, kTileRows)                                  \
-    LLMX_KTILE_ROUTED(llmx_##t##_routed_tile8, KT, signed char, kTileRows)                             \
+    LLMX_RTILE8_##fetch(t, KT) \
     LLMX_KTILE_ROUTED(llmx_##t##_routed_narrow16, KT, short, kNarrowRows)                              \
     LLMX_NARROW8(t, KT)                                                                                \
     LLMX_STREAM(llmx_##t##_routed_stream8, KT)                                                         \
@@ -4474,28 +4553,28 @@ LLMX_GROUPED(llmx_q8_0_routed_half8_g8, signed char, 8, q8_0_rows_half<8, 2, 4, 
     extern "C" __global__ void __launch_bounds__(kStreamLanes) llmx_##t##_routed_stream16_8(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { routed_stream<KT, kStreamRows, kNarrowRows>(c, g, q, dx); }
 #define LLMX_MID8_streams(t, KT) \
     extern "C" __global__ void __launch_bounds__(kStreamLanes) llmx_##t##_routed_stream32_8(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { routed_stream<KT, kNarrowRows, kMidRows>(c, g, q, dx); }
-LLMX_KTYPE(q4_k, rq::Q4_K, tiles)
-LLMX_KTYPE(q5_k, rq::Q5_K, tiles)
-LLMX_KTYPE(q6_k, rq::Q6_K, tiles)
-LLMX_KTYPE(q4_0, rq::Q4_0, tiles)
-LLMX_KTYPE(q4_1, rq::Q4_1, tiles)
-LLMX_KTYPE(q5_0, rq::Q5_0, tiles)
-LLMX_KTYPE(q5_1, rq::Q5_1, tiles)
-LLMX_KTYPE(iq4_nl, rq::IQ4_NL, tiles)
-LLMX_KTYPE(q3_k, rq::Q3_K, tiles)
-LLMX_KTYPE(q2_k, rq::Q2_K, tiles)
-LLMX_KTYPE(iq4_xs, rq::IQ4_XS, tiles)
-LLMX_KTYPE(iq2_xxs, rq::IQ2_XXS, tiles)
-LLMX_KTYPE(iq2_xs, rq::IQ2_XS, tiles)
-LLMX_KTYPE(iq3_s, rq::IQ3_S, tiles)
-LLMX_KTYPE(iq2_s, rq::IQ2_S, tiles)
-LLMX_KTYPE(iq3_xxs, rq::IQ3_XXS, tiles)
-LLMX_KTYPE(iq1_s, rq::IQ1_S, tiles)
-LLMX_KTYPE(iq1_m, rq::IQ1_M, tiles)
-LLMX_KTYPE(q1_0, rq::Q1_0, tiles)
-LLMX_KTYPE(q2_0, rq::Q2_0, tiles)
-LLMX_KTYPE(nvfp4, rq::NVFP4, tiles)
-LLMX_KTYPE(mxfp4, rq::MXFP4, streams)
+LLMX_KTYPE(q4_k, rq::Q4_K, tiles, fetched)
+LLMX_KTYPE(q5_k, rq::Q5_K, tiles, plain)
+LLMX_KTYPE(q6_k, rq::Q6_K, tiles, plain)
+LLMX_KTYPE(q4_0, rq::Q4_0, tiles, plain)
+LLMX_KTYPE(q4_1, rq::Q4_1, tiles, plain)
+LLMX_KTYPE(q5_0, rq::Q5_0, tiles, plain)
+LLMX_KTYPE(q5_1, rq::Q5_1, tiles, plain)
+LLMX_KTYPE(iq4_nl, rq::IQ4_NL, tiles, plain)
+LLMX_KTYPE(q3_k, rq::Q3_K, tiles, plain)
+LLMX_KTYPE(q2_k, rq::Q2_K, tiles, plain)
+LLMX_KTYPE(iq4_xs, rq::IQ4_XS, tiles, plain)
+LLMX_KTYPE(iq2_xxs, rq::IQ2_XXS, tiles, plain)
+LLMX_KTYPE(iq2_xs, rq::IQ2_XS, tiles, plain)
+LLMX_KTYPE(iq3_s, rq::IQ3_S, tiles, plain)
+LLMX_KTYPE(iq2_s, rq::IQ2_S, tiles, plain)
+LLMX_KTYPE(iq3_xxs, rq::IQ3_XXS, tiles, plain)
+LLMX_KTYPE(iq1_s, rq::IQ1_S, tiles, plain)
+LLMX_KTYPE(iq1_m, rq::IQ1_M, tiles, plain)
+LLMX_KTYPE(q1_0, rq::Q1_0, tiles, plain)
+LLMX_KTYPE(q2_0, rq::Q2_0, tiles, plain)
+LLMX_KTYPE(nvfp4, rq::NVFP4, tiles, plain)
+LLMX_KTYPE(mxfp4, rq::MXFP4, streams, plain)
 #if GPU_IMMA8
 // The K-quants' tall 8-bit builds, k_tile at 128 outputs, which only the tensor-core body has: 64 rows a block, and the square build of 128 rows for calls of more than 64.
 #define LLMX_KTALL8(name, KT)     extern "C" __global__ void LLMX_TILE8_BOUNDS(tile8_blocks<KT>()) name(LLMX_GRID_CONST TileCall c, const signed char* q, const float* dx) { k_tile<KT, signed char, false, kTileRows, 2 * kTileOut>(c, q, dx); }
@@ -4513,7 +4592,7 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     mxfp4_quad_rows(c, q, dx, nin, ncols, add);
 }
 LLMX_ROUTED(llmx_mxfp4_quad_routed8, signed char, mxfp4_quad_rows)
-// Q4_K's in-place one-column rows are a build of their own, which the host picks by gpu_shape::place_rows, so llmx_q4_k_rows8_1 keeps k_rows' registers on wider calls.
+// Q4_K's in-place one-column rows are a build of their own, which the host picks by the regime table (gpu_shape::wins), so llmx_q4_k_rows8_1 keeps k_rows' registers on wider calls.
 extern "C" __global__ void __launch_bounds__(kThreads)
     llmx_q4_k_place8_1(RowCall c, const signed char* q, const float* dx, unsigned long long nin, int, int add) {
     k45_rows1<rq::Q4_K>(c, q, dx, nin, add);
@@ -4546,6 +4625,29 @@ __device__ inline float twin_amax(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, lane_xor(a, o));
     return a;
+}
+// twin_amax of N values a lane at once, level by level, so each level's N exchanges share one wait.
+template <int N>
+__device__ __forceinline__ void twin_amax_n(const float (&v)[N], float (&am)[N]) {
+#pragma unroll
+    for (int k = 0; k < N; ++k) am[k] = fabsf(v[k]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+        for (int k = 0; k < N; ++k) am[k] = fmaxf(am[k], lane_xor(am[k], o));
+}
+// twin_value<signed char, 127>'s code and scale without its stores or branch: the same operations in the same order, amax == 0 taken by select, so the bits are the same.
+__device__ __forceinline__ int twin_code8(float v, float amax, float& d) {
+    int e = 0;
+    (void)frexpf(amax, &e);
+    const int s = (amax >= 0x1p-100f && amax <= 0x1p100f) ? 0 : 1 - e;
+    const float an = ldexpf(amax, s), xn = ldexpf(v, s);
+    const float r = xn * (127.0f / an);
+    float t = floorf(fabsf(r) + 0.5f);
+    t = fminf(t, 127.0f);
+    const signed char c = (signed char)(r < 0.0f ? -t : t);
+    d = amax == 0.0f ? 0.0f : ldexpf(an / 127.0f, -s);
+    return amax == 0.0f ? 0 : (int)c;
 }
 // A lane's half blocks of NS steps of R rows in the half-block builds' lanes: one 16-byte and one trailing word load a block, then its products in block order.
 template <int NS, int R>
@@ -4745,23 +4847,37 @@ struct HcJoin {
 };
 constexpr unsigned kHcJoinA = 8;   // a thread's values of a stream, so a join's dim is at most kHcJoinA * kThreads
 // The take of the pending one-shot (GpuCollective, TakeDesc): the peer's partial at i, read once early by ent_take_issue and finished by ent_take, which re-polls only a slot still armed.
-// It is the one place the take's form lives, so another form replaces these two alone; members are 1 or 2, so the sum in member order is own + peer either way.
+// It is the one place the take's form lives, so another form replaces these three alone; members are 1 or 2, so the sum in member order is own + peer either way.
 struct EntTake {
     float* slot;                 // this member's staging of the peer's partial, or null
     const GroupPeers* p;
     GroupSignal* self;
     unsigned long long deadline, tick, next;
     int* failed;
+    bool dead;                   // this member's abort was set when the take opened, so no slot is trusted
 };
 __device__ inline unsigned ent_take_issue(const EntTake& k, unsigned i) {
     return k.slot ? atomic_load_relaxed_device((const unsigned*)(k.slot + i)) : 0u;
 }
+// After the thread's slot loads are issued: abort is sticky once a wait gave up and a late push can follow it, so a take that opens aborted reads no slot and still ends in group_failed.
+// Thread 0 alone stores failed, after its own clear of it, so the store races no clear.
+__device__ inline void ent_take_open(EntTake& k) {
+    k.dead = k.slot && atomic_load_relaxed_system(&k.self->abort);
+    if (threadIdx.x == 0 && k.dead) atomic_store_relaxed_block(k.failed, 1);
+}
 __device__ inline float ent_take(EntTake& k, unsigned first, unsigned i, float own) {
     if (!k.slot) return own;
-    unsigned u = first;
-    while (u == kGroupArmed) {
-        for (unsigned c = 0; c < kGroupSpinChecks && u == kGroupArmed; ++c) u = *(const volatile unsigned*)(k.slot + i);
-        if (u == kGroupArmed && group_stop(k.p, k.self, k.deadline, k.tick, &k.next, k.failed)) u = kGroupQuiet;
+    unsigned u = k.dead ? kGroupQuiet : first;
+    if (u == kGroupArmed) {
+        do {
+            for (unsigned c = 0; c < kGroupSpinChecks && u == kGroupArmed; ++c) u = *(const volatile unsigned*)(k.slot + i);
+            if (u == kGroupArmed && group_stop(k.p, k.self, k.deadline, k.tick, &k.next, k.failed)) u = kGroupQuiet;
+        } while (u == kGroupArmed);
+        // A slot that turned unarmed during the wait may hold a push that followed the peer's abort, so abort is read again before the value is used.
+        if (atomic_load_relaxed_system(&k.self->abort)) {
+            atomic_store_relaxed_block(k.failed, 1);
+            u = kGroupQuiet;
+        }
     }
     return own + __uint_as_float(u);
 }
@@ -4791,13 +4907,14 @@ __device__ inline void hc_mix_fused(const HcMix& a, const HcJoin* jn) {
             if (t == 0) failed = 0;
             const unsigned long long now = (unsigned long long)wall_clock();
             EntTake tk{jn->peers ? jn->peers->stage[jn->rank] + jn->half_at + (1u - jn->rank) * jn->cap : nullptr, jn->peers, jn->peers ? (GroupSignal*)jn->peers->signal[jn->rank] : nullptr,
-                       jn->timeout ? now + jn->timeout : ~0ull, jn->tick, now + jn->tick, &failed};
+                       jn->timeout ? now + jn->timeout : ~0ull, jn->tick, now + jn->tick, &failed, false};
             const float wgt = 2.0f * (1.0f / (1.0f + expf(-(jn->gin[B] / (float)H))));
 #pragma unroll
             for (unsigned k = 0; k < kHcJoinA; ++k) {
                 const unsigned i = t + k * kThreads;
                 if (i < E) bv[k] = jn->blk[i], xv[k] = xs[i], ta[k] = ent_take_issue(tk, i);
             }
+            ent_take_open(tk);
             __syncthreads();
             float s = 0.0f;
 #pragma unroll
@@ -5113,7 +5230,179 @@ __device__ inline void hc_mix(const HcMix& a) {
     }
 #endif
 }
+constexpr int kHcUpHeld = 8;   // the up rows a lane holds: a wave's four teams take 8 outputs of each stream
+static_assert(kHcUpHeld * (kThreads / 64) == 32, "a block's waves hold one twin block of outputs");
+// One column of four streams' Q8_0 mix on two grid barriers, with hc_mix<1>'s bits: the stream blocks norm and inject, a down row a wave, a block an output twin block of each stream.
+// J takes the pending join (llmx_hc_join_q8), each stream block injecting own + peer with llmx_inject_streams' expression before its squares; inlined, no call or scratch (docs/src/backends-gpu.md).
+template <bool J>
+__device__ __forceinline__ void hc_mix_q8(const HcMix& a, const HcJoin* jn) {
+#if GPU_WAVE == 64
+    constexpr unsigned H = 4;
+    constexpr int NS = 8;   // 256 blocks at dim 2048
+    __shared__ float lds[kThreads];
+    __shared__ __attribute__((aligned(16))) signed char lq[kHcMaxLow];
+    __shared__ float ld[kHcMaxLow / 32];
+    [[maybe_unused]] __shared__ int failed;   // the join's alone
+    const unsigned G = gridDim.x, B = blockIdx.x, t = threadIdx.x, lane = t % 64, wv = t / 64;
+    const unsigned E = a.dim, L = a.lowr, R = H * E, blocks = R / 32, DB = G - H;
+    const unsigned wave = B * (kThreads / 64) + wv;
+    const bool down = B < DB && wave < L, stream = B >= DB;
+    // The launch finds its code cold among a decode step's kernels: each thread reads one line of it into L2, held until the first barrier waits for every load anyway.
+    unsigned pf;
+    if constexpr (J) pf = GPU_CODE_PREFETCH_TO(llmx_hc_join_q8_stop, B + G * t, 1024u);
+    else pf = GPU_CODE_PREFETCH_TO(llmx_hc_mix_q8_stop, B + G * t, 1024u);
+    HalfLoads<NS, 1> dl;
+    if (down) {
+        const unsigned* w[1] = {(const unsigned*)(a.down + (unsigned long long)wave * blocks * kQ8)};
+        dl.load(w, lane >> 1, blocks, lane & 1);
+    }
+    if (stream) {
+        const unsigned s0 = B - DB;
+        const float* xs = a.x + s0 * E;
+        const float* ws = a.norm_w + s0 * E;
+        float xv[kHcJoinA], nw[kHcJoinA];
+        if constexpr (J) {
+            float bv[kHcJoinA];
+            unsigned ta[kHcJoinA];
+            if (t == 0) failed = 0;
+            const unsigned long long now = (unsigned long long)wall_clock();
+            EntTake tk{jn->peers ? jn->peers->stage[jn->rank] + jn->half_at + (1u - jn->rank) * jn->cap : nullptr, jn->peers, jn->peers ? (GroupSignal*)jn->peers->signal[jn->rank] : nullptr,
+                       jn->timeout ? now + jn->timeout : ~0ull, jn->tick, now + jn->tick, &failed, false};
+            const float wgt = 2.0f * (1.0f / (1.0f + expf(-(jn->gin[s0] / (float)H))));
+#pragma unroll
+            for (unsigned k = 0; k < kHcJoinA; ++k) {
+                const unsigned i = t + k * kThreads;
+                if (i < E) bv[k] = jn->blk[i], xv[k] = xs[i], nw[k] = ws[i], ta[k] = ent_take_issue(tk, i);
+            }
+            ent_take_open(tk);
+            __syncthreads();
+#pragma unroll
+            for (unsigned k = 0; k < kHcJoinA; ++k) {
+                const unsigned i = t + k * kThreads;
+                if (i < E) {
+                    xv[k] = fmaf(ent_take(tk, ta[k], i, bv[k]), wgt, xv[k]);
+                    jn->xw[s0 * E + i] = xv[k];
+                }
+            }
+        } else {
+#pragma unroll
+            for (unsigned k = 0; k < kHcJoinA; ++k) {
+                const unsigned i = t + k * kThreads;
+                if (i < E) xv[k] = xs[i], nw[k] = ws[i];
+            }
+        }
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned k = 0; k < kHcJoinA; ++k)
+            if (t + k * kThreads < E) s = fmaf(xv[k], xv[k], s);
+        const float r = 1.0f / sqrtf(block_sum<kThreads>(s, lds) / (float)E + a.eps);
+        if (t == 0) a.rr[s0] = r;
+        float v[kHcJoinA], am[kHcJoinA];
+#pragma unroll
+        for (unsigned k = 0; k < kHcJoinA; ++k) v[k] = t + k * kThreads < E ? xv[k] * (r * nw[k]) : 0.0f;
+        twin_amax_n(v, am);
+#pragma unroll
+        for (unsigned k = 0; k < kHcJoinA; ++k) {
+            const unsigned i = t + k * kThreads, e = s0 * E + i;
+            if (i < E) {
+                float d;
+                a.normed[e] = v[k];
+                a.nq[e] = (signed char)twin_code8(v[k], am[k], d);
+                if (e % 32 == 0) a.nd[e / 32] = d;
+            }
+        }
+    }
+    code_keep(pf);
+    hc_bar(a.bar, G);
+    if constexpr (J) {
+        // Every stream's block has read the take, so the first arms its slots again for the sum after next.
+        if (B == DB && jn->peers) {
+            unsigned* const slot = (unsigned*)(jn->peers->stage[jn->rank] + jn->half_at + (1u - jn->rank) * jn->cap);
+            for (unsigned i = t; i < E; i += kThreads) slot[i] = kGroupArmed;
+        }
+    }
+    if (stream) {
+        const unsigned so = B - DB;
+        lds[t] = hc_chain(a.inj + (unsigned long long)so * R, a.normed, t, R, 0.0f);
+        __syncthreads();
+        for (int h = kThreads / 2; h > 0; h >>= 1) {
+            if ((int)t < h) lds[t] = lds[t] + lds[t + h];
+            __syncthreads();
+        }
+        if (t == 0) a.injg[so] = lds[0];
+    } else if (down) {
+        float acc[1] = {0.0f};
+        dl.dots(a.nq, a.nd, lane >> 1, blocks, lane & 1, acc);
+        const float v = wave_sum(acc[0]);
+        if (lane == 0) {
+            const float vs = v * a.scale;
+            a.low[wave] = vs / (1.0f + expf(-vs));
+        }
+    }
+    const unsigned p = lane % 16, uhl = p & 1, tm = lane / 16, ublocks = L / 32, urow = ublocks * kQ8, nb = E / 32;
+    const bool up = B < nb;
+    const unsigned ob = tm * E + B * 32 + wv * kHcUpHeld;
+    HalfLoads<1, kHcUpHeld> ul;
+    if (up) {
+        const unsigned* w[kHcUpHeld];
+#pragma unroll
+        for (int j = 0; j < kHcUpHeld; ++j) w[j] = (const unsigned*)(a.up + (unsigned long long)(ob + (unsigned)j) * urow);
+        ul.load(w, p >> 1, ublocks, uhl);
+    }
+    hc_bar(a.bar, 2 * G);
+    if (up) {
+        const unsigned d = B * 32 + t % 32;
+        float nn[H];
+        if (wv == 0) {
+#pragma unroll
+            for (unsigned s = 0; s < H; ++s) nn[s] = a.normed[s * E + d];
+        }
+        for (unsigned i = t; i < L; i += kThreads) {
+            const float y = a.low[i];
+            (void)twin_value<signed char, 127>(y, twin_amax(y), lq + i, ld + i / 32, (int)(i % 32));
+        }
+        __syncthreads();
+        float acc[kHcUpHeld];
+#pragma unroll
+        for (int j = 0; j < kHcUpHeld; ++j) acc[j] = 0.0f;
+        ul.dots(lq, ld, p >> 1, ublocks, uhl, acc);
+#pragma unroll
+        for (int j = 0; j < kHcUpHeld; ++j) {
+            const float g = wave_sum(acc[j] + 0.0f, 8);
+            if (p == 0) {
+                a.gates[ob + (unsigned)j] = g;
+                lds[tm * 32 + wv * kHcUpHeld + (unsigned)j] = g;
+            }
+        }
+        __syncthreads();
+        if (wv == 0) {
+            float sum = 0.0f;
+#pragma unroll
+            for (unsigned s = 0; s < H; ++s) sum = fmaf(nn[s], 1.0f / (1.0f + expf(-lds[s * 32 + t % 32])), sum);
+            const float v = sum / (float)H, am = twin_amax(v);
+            if (t < 32) {
+                a.out[d] = v;
+                if (a.oq) (void)twin_value<signed char, 127>(v, am, a.oq + d, a.od + d / 32, (int)t);
+            }
+        }
+    }
+    __syncthreads();
+    // A failed take turns the group to its failure path, as llmx_hc_join_q4_k's does.
+    if constexpr (J)
+        if (t == 0 && stream && jn->peers && failed) group_failed(jn->peers, (int)jn->members, (int)jn->rank);
+    if (t == 0 && atomicAdd(a.bar + 1, 1u) == G - 1) {
+        atomicExch(a.bar, 0u);
+        atomicExch(a.bar + 1, 0u);
+    }
+#endif
+}
 } // namespace
+// Four streams of at most 2048 with an F32 inject and a low rank of at most 256, one column (backend_core.hpp, hc_q8_fits).
+extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_hc_mix_q8(HcMix a) { hc_mix_q8<false>(a, nullptr); }
+GPU_CODE_STOP(llmx_hc_mix_q8_stop)
+// The same column with the pending join in its stream blocks (backend_core.hpp, hyper_mix's joins).
+extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_hc_join_q8(HcJoin a) { hc_mix_q8<true>(a.m, &a); }
+GPU_CODE_STOP(llmx_hc_join_q8_stop)
 extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_hc_mix(HcMix a) { hc_mix<1>(a); }
 extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_hc_mix8(HcMix a) { hc_mix<8>(a); }
 
@@ -5212,7 +5501,7 @@ __device__ inline void hc_entry(const HcEntry& a) {
     if (t == 0) failed = 0;
     const unsigned long long now = (unsigned long long)wall_clock();
     EntTake tk{a.peers ? a.peers->stage[a.rank] + a.half_at + (1u - a.rank) * a.cap : nullptr, a.peers, a.peers ? (GroupSignal*)a.peers->signal[a.rank] : nullptr,
-               a.timeout ? now + a.timeout : ~0ull, a.tick, now + a.tick, &failed};
+               a.timeout ? now + a.timeout : ~0ull, a.tick, now + a.tick, &failed, false};
     // A's operands and the take's first reads, then the tile's down rows, which stream while A computes: a wave's loads return in issue order.
     const bool injr = a.inj && rg >= 1 && rg <= H;
     float bva[kEntA], xa[kEntA], wa[kEntA], xk[kEntA], wgt = 0.0f;
@@ -5227,6 +5516,7 @@ __device__ inline void hc_entry(const HcEntry& a) {
             wa[k] = a.nw[gi];
             ta[k] = ent_take_issue(tk, dbase + i);
         }
+        ent_take_open(tk);
     } else {
 #pragma unroll
         for (unsigned k = 0; k < kEntA; ++k) wa[k] = a.nw[gbase + t + k * kThreads];
@@ -5750,15 +6040,23 @@ __device__ inline void down(const MfDown& a) {
     __syncthreads();
     if constexpr (Q8) {
         // A half wave a task, each lane its block and the block 16 on, added as the wave's first tree level adds lane l + 32 to lane l, then the half's tree: the one-column build's bits for a row of at most 32 blocks.
-        const unsigned sl = lane % 32, hl = sl & 1, bd = sl >> 1;
-        for (unsigned task = threadIdx.x / 32; task < RB * k; task += 8) {
+        // The next task's first block loads while this task's products run.
+        const unsigned sl = lane % 32, hl = sl & 1, bd = sl >> 1, hw = threadIdx.x / 32;
+        auto task_row = [&](unsigned task) {
+            return (const unsigned*)(a.rc.c.w[0] + sid[task / RB] * a.rc.stride[0] + (unsigned long long)(o0 + task % RB) * row_bytes);
+        };
+        auto task_live = [&](unsigned task) { return task < RB * k && bd < nb && sid[task / RB] < a.rc.n_expert; };
+        HalfWords nx = {};
+        if (task_live(hw)) nx = half_words(task_row(hw), bd, hl);
+        for (unsigned task = hw; task < RB * k; task += 8) {
+            const HalfWords cur = nx;
+            if (task_live(task + 8)) nx = half_words(task_row(task + 8), bd, hl);
             const unsigned j = task / RB, rr = task % RB;
-            const unsigned id = sid[j];
-            if (id >= a.rc.n_expert) continue;
-            const unsigned* w = (const unsigned*)(a.rc.c.w[0] + id * a.rc.stride[0] + (unsigned long long)(o0 + rr) * row_bytes);
+            if (sid[j] >= a.rc.n_expert) continue;
+            const unsigned* w = task_row(task);
             const int4* xq = lq + j * (nin / 16);
             const float* xd = ld + j * nb;
-            const float v = q8_half_lane(w, xq, xd, bd, nb, hl) + q8_half_lane(w, xq, xd, bd + 16, nb, hl);
+            const float v = (bd < nb ? half_word_dot(cur, xq[bd * 2 + hl], xd[bd], bd, hl) : 0.0f) + q8_half_lane(w, xq, xd, bd + 16, nb, hl);
             const float s = wave_sum(v, 16);
             if (sl == 0) part[rr * KM + j] = s;
         }
@@ -5956,6 +6254,85 @@ LLMX_STEP_DOWN_CN(q8_0, rq::Q8_0, 1, signed char)
 extern "C" __global__ void __launch_bounds__(576) llmx_moe_step_down1_q4_k(MfDown a) { down_rows1<rq::Q4_K, signed char>(a); }
 // Q6_K's, on its cluster of 16.
 extern "C" __global__ void __launch_bounds__(576) llmx_moe_step_down1_q6_k(MfDown a) { down_rows1<rq::Q6_K, signed char>(a); }
+// Q8_0's down of rows of at most 8 blocks and 8 picks with a Q8_0 shared expert: 8 output rows a block, 16 lanes a task, the shared rows on the fifth wave (docs/src/backends-gpu.md).
+// The sums are down<Q8_0>'s: a half block a lane, the absent half wave's +0, then the 16 lanes' tree, so each output has the generic build's bits.
+extern "C" __global__ void __launch_bounds__(320) llmx_moe_step_down_q8_0_p16(MfDown a) {
+    constexpr unsigned KM = 8, FFM = 256, RB = 8, NT = 256, P = 16, SLOTS = NT / P, TPL = RB * KM / SLOTS;
+    static_assert(SLOTS * TPL == RB * KM && P * 16 == FFM, "the tasks are KM picks of RB rows, and the P lanes' half blocks a row of FFM values");
+    __shared__ int4 lq[KM * FFM / 16];
+    __shared__ float ld[KM * FFM / 32];
+    __shared__ float part[RB * KM];
+    __shared__ float shv[RB];
+    __shared__ unsigned sid[KM];
+    __shared__ float swt[KM];
+    const unsigned nin = (unsigned)a.nin, k = a.k, nb = nin / 32, row_bytes = nb * kQ8;
+    const unsigned o0 = blockIdx.y * RB, xr = blockIdx.x, t = threadIdx.x;
+    const unsigned long long first = a.rc.first + (unsigned long long)xr * k;
+    const float y0 = t < RB ? a.y0[xr * a.y0s + o0 + t] : 0.0f;
+    // Lane p of a slot holds half block p of tasks slot + i * SLOTS, task j * RB + rr pick j's output row o0 + rr.
+    const unsigned p = t % P, slot = t / P, bd = p >> 1, hl = p & 1;
+    HalfWords h[TPL];
+    bool live[TPL];
+    if (t < NT) {
+#pragma unroll
+        for (unsigned i = 0; i < TPL; ++i) {
+            const unsigned task = slot + i * SLOTS, j = task / RB, rr = task % RB;
+            const unsigned id = j < k ? a.rc.ids[first + j] : 0xffffffffu;
+            live[i] = id < a.rc.n_expert;
+            const unsigned* w = (const unsigned*)(a.rc.c.w[0] + (unsigned long long)(live[i] ? id : 0) * a.rc.stride[0] + (unsigned long long)(o0 + rr) * row_bytes);
+            if (live[i] && bd < nb) h[i] = half_words(w, bd, hl);
+            else h[i] = {};
+        }
+    }
+    {
+        const int4* gq = (const int4*)(a.aq + first * nin);
+        const float* gd = a.ad + first * nb;
+        if (t < k) sid[t] = a.rc.ids[first + t], swt[t] = a.weights[first + t];
+        for (unsigned i = t; i < k * nin / 16; i += blockDim.x) lq[i] = gq[i];
+        for (unsigned i = t; i < k * nb; i += blockDim.x) ld[i] = gd[i];
+    }
+    __syncthreads();
+    if (t < NT) {
+#pragma unroll
+        for (unsigned i = 0; i < TPL; ++i) {
+            const unsigned task = slot + i * SLOTS, j = task / RB, rr = task % RB;
+            float s = (bd < nb && j < k ? half_word_dot(h[i], lq[j * (nin / 16) + bd * 2 + hl], ld[j * nb + bd], bd, hl) : 0.0f) + 0.0f;
+#pragma unroll
+            for (int m = P / 2; m > 0; m /= 2) s += lane_xor(s, m);
+            if (p == 0 && live[i] && j < k) part[rr * KM + j] = s;
+        }
+    } else if (t - NT < RB * 4) {
+        // Lane q of a row holds its leaves q, q + 4, q + 8 and q + 12, added as the half wave's tree adds them at distances 8 and 4.
+        const unsigned u = t - NT, q = u % 4, rr = u / 4, sb = (unsigned)(a.snin / 32);
+        const Row r = row_of(a.sc, o0 + rr, sb * kQ8);
+        const int4* sq = (const int4*)(a.sq + (unsigned long long)xr * a.snin);
+        const float* sdx = a.sdx + (unsigned long long)xr * sb;
+        float v[4];
+#pragma unroll
+        for (unsigned l = 0; l < 4; ++l) {
+            const unsigned leaf = q + l * 4;
+            v[l] = q8_half_lane((const unsigned*)r.w, sq, sdx, leaf >> 1, sb, leaf & 1) + 0.0f;
+        }
+        v[0] = v[0] + v[2];
+        v[1] = v[1] + v[3];
+        float s = v[0] + v[1];
+        s += lane_xor(s, 2);
+        s += lane_xor(s, 1);
+        if (q == 0) shv[rr] = s;
+    }
+    __syncthreads();
+    if (t < RB) {
+        float s = 0.0f;
+        for (unsigned j = 0; j < k; ++j)
+            if (sid[j] != 0xffffffffu) {
+                const float product = swt[j] * part[t * KM + j];
+                s = j == 0 ? product : s + product;
+            }
+        float* y = a.y + xr * a.sc.nout[0] + o0 + t;
+        const float c = y0 + s;
+        *y = c + shv[t];
+    }
+}
 // The f16 class's builds of the K-quants, the types a fixture reaches: the int16 twin of h and of the acts, staged at two bytes a value (backend_core.hpp TwinKernels step_up16).
 LLMX_STEP(q4_k16, rq::Q4_K, short)
 LLMX_STEP(q5_k16, rq::Q5_K, short)
@@ -5977,3 +6354,97 @@ GPU_CODE_STOP(llmx_hcx_entry_stop)
 // Up to 4 rows (an MTP verify window), the inject already applied: a grid of 2 blocks a CU (120 on the MI50, at least 103).
 extern "C" __global__ void __launch_bounds__(mi50_hcx::kT, 2) llmx_hcx_entry4(mi50_hcx::HcEntry a) { mi50_hcx::hcx<4, 5, 1>(a, HCX_CODE(llmx_hcx_entry4_stop)); }
 GPU_CODE_STOP(llmx_hcx_entry4_stop)
+#if GPU_WAVE == 64
+// Q4_K's tile copy of a product matrix (backend_core.hpp tile8_of), a thread a row's block: 8-row tiles, block kb of a tile at kb * 8 * 148 and row r of it at + r * 148.
+// A record is the block's d and dmin word, a word {sv 2c, sv 2c + 1, mv 2c, mv 2c + 1} for each chunk c as k45_scale_min decodes them, then the 128 quant bytes as stored.
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_q4_k_tile8_pack(const unsigned* __restrict__ src, unsigned* __restrict__ dst, unsigned long long rows, unsigned long long kblocks) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * kThreads + threadIdx.x;
+    if (i >= rows * kblocks) return;
+    const unsigned long long row = i / kblocks, kb = i % kblocks;
+    const unsigned* b = src + (row * kblocks + kb) * 36;
+    unsigned* o = dst + ((row / 8) * 8 * kblocks + kb * 8 + row % 8) * 37;
+    const unsigned sc[3] = {b[1], b[2], b[3]};
+    o[0] = b[0];
+#pragma unroll
+    for (unsigned c = 0; c < 4; ++c) {
+        unsigned s0, m0, s1, m1;
+        k45_scale_min(sc, 2 * c, s0, m0);
+        k45_scale_min(sc, 2 * c + 1, s1, m1);
+        o[1 + c] = s0 | s1 << 8 | m0 << 16 | m1 << 24;
+    }
+#pragma unroll
+    for (int k = 0; k < 32; ++k) o[5 + k] = b[4 + k];
+}
+// One column of Q4_K's 8-bit rows from the tile copy, 8 rows a block: wave kq takes blocks kb % 4 == kq, lane 8 r + t unit t of row r.
+// Lane t's chain is k_rows' chain 8 (kb % 4) + t with the same k_unit terms, folded as the cluster tree folds them, so a row has the row build's bits.
+__device__ __forceinline__ void q4k_tile8_rows(const RowCall& rc, const signed char* __restrict__ q, const float* __restrict__ dx, unsigned long long nin, int add, float* sh) {
+    using KT = rq::Q4_K;
+    constexpr int RT = 8, RB = 148;
+    const int lane = threadIdx.x % 64, row = lane / 8;
+    const unsigned t = (unsigned)(lane % 8), c = t >> 1, h = t & 1;
+    const unsigned kq = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    const unsigned long long kblocks = nin / 256, row_bytes = kblocks * RB;
+    for (unsigned long long base = (unsigned long long)RT * blockIdx.x; base < rc.total; base += (unsigned long long)RT * gridDim.x) {
+        const Row r = row_of(rc, base, row_bytes);
+        float acc = 0.0f, acc2 = 0.0f;
+        const unsigned char* a0 = r.w + (unsigned long long)kq * (RT * RB) + row * RB;
+        for (unsigned long long kb = kq; kb < kblocks; kb += 4, a0 += 4 * RT * RB) {
+            const unsigned hd = *(const unsigned*)a0;
+            const unsigned sm = *(const unsigned*)(a0 + 4 + 4 * c);
+            const QWords<4> qw = *(const QWords<4>*)(a0 + 20 + 16 * t);
+            const unsigned long long xb = kb * 8 + 2 * c;
+            const int4 x0 = *(const int4*)(q + xb * 32 + 16 * h), x1 = *(const int4*)(q + (xb + 1) * 32 + 16 * h);
+            const float xd0 = dx[xb], xd1 = dx[xb + 1];
+            const float d = __half2float(__ushort_as_half((unsigned short)(hd & 0xffff))), dmin = __half2float(__ushort_as_half((unsigned short)(hd >> 16)));
+            const unsigned qv[4] = {qw.x, qw.y, qw.z, qw.w};
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                unsigned v[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] = (qv[i] >> (4 * s)) & 0x0F0F0F0Fu;
+                int ww[4];
+#pragma unroll
+                for (int i = 0; i < 4; i += 2) {
+                    const unsigned pair[2] = {v[i], v[i + 1]};
+                    int w2[KWords<signed char>::n];
+                    widen<signed char, KT>(pair, w2);
+#pragma unroll
+                    for (int x = 0; x < KWords<signed char>::n; ++x) ww[i / 2 * KWords<signed char>::n + x] = w2[x];
+                }
+                const int4 xv = s ? x1 : x0;
+                const int xw[4] = {xv.x, xv.y, xv.z, xv.w};
+                int xsum = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) xsum = word_dot(0x01010101, xw[i], xsum, (signed char)0);
+                const float ds = d * (float)((sm >> (8 * s)) & 0xff), dm = dmin * (float)((sm >> (16 + 8 * s)) & 0xff);
+                k_unit<KT, signed char, 1>(ww, xw, xsum, ds, dm, s ? xd1 : xd0, acc, acc2);
+            }
+        }
+        sh[kq * 64 + lane] = acc;
+        __syncthreads();
+        if (kq == 0) {
+            const float v = (sh[lane] + sh[128 + lane]) + (sh[64 + lane] + sh[192 + lane]);
+            const float s = wave_sum(v, 4);
+            if (t == 0 && base + row < rc.total) Cols{}.store(r.y + row, s, add, base + row);
+        }
+        __syncthreads();
+    }
+}
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_q4_k_tile8_rows(RowCall c, const signed char* __restrict__ q, const float* __restrict__ dx, unsigned long long nin, int ncols, int add) {
+    (void)ncols;
+    __shared__ float sh[256];
+    q4k_tile8_rows(c, q, dx, nin, add, sh);
+}
+// Q4_K's 8-bit prompt tile and row builds of 1 to 16 columns on the tile copy: llmx_q4_k_tile8's and llmx_q4_k_rows8_*'s bodies over its records (K4T8Raw, K4T8Lane), with their bits.
+extern "C" __global__ void LLMX_TILE8_BOUNDS(tile8_blocks<rq::Q4_K>()) llmx_q4_kt_tile8(LLMX_GRID_CONST TileCall c, const signed char* q, const float* dx) {
+    const unsigned pf = LLMX_TILE_FETCH(llmx_q4_kt_tile8_stop);
+    k_tile<rq::Q4_K, signed char, false, kTileRows, 4, K4T8Raw>(c, q, dx);
+    code_keep(pf);
+}
+GPU_CODE_STOP(llmx_q4_kt_tile8_stop)
+LLMX_KROWS(llmx_q4_kt_rows8_1, rq::Q4_K, 1, signed char, 1, K4T8Lane)
+LLMX_KROWS(llmx_q4_kt_rows8_2, rq::Q4_K, 2, signed char, 2, K4T8Lane)
+LLMX_KROWS(llmx_q4_kt_rows8_4, rq::Q4_K, 4, signed char, 4, K4T8Lane)
+LLMX_KROWS(llmx_q4_kt_rows8_8, rq::Q4_K, 8, signed char, 4, K4T8Lane)
+LLMX_KROWS(llmx_q4_kt_rows8_16, rq::Q4_K, 16, signed char, 4, K4T8Lane)
+#endif

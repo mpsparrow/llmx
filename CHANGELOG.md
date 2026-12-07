@@ -10,6 +10,8 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 
 ### Added
 
+- MI50 runs its gfx906 kernel set by default with the same results, and `--kernels generic` turns it off ([USAGE](docs/USAGE.md)).
+- At int8 on MI50, Qwen4 Q4_K matrices are repacked in place for faster decode ([Q4_K repack](docs/src/backends-gpu.md#q4_k-repack)).
 - `llmx pull` resumes an interrupted download, splits its slowest range across idle streams and shows live progress ([pull](docs/USAGE.md#llmx-pull)).
 - Qwen4 and Qwen4-MoE models run as `qwen4exp`, from files with their projection pairs split or merged ([Qwen4 files](docs/QWEN38-FLASH.md#14-qwen4-files)).
 - `serve` and `chat` run on Qwen4 files: the chat renderer takes Jinja's `sort` filter ([chat renderer](docs/src/inference-chat.md)).
@@ -28,6 +30,10 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 
 ### Changed
 
+- Qwen4-35B-A3B prompts of 1500 to 2048 tokens read 11 to 17% faster at int8 on two MI50s over ROCm ([GPU kernels](docs/src/backends-gpu.md)).
+- Qwen4-35B-A3B prompts read about 1.5% faster on two MI50s over ROCm ([GPU kernels](docs/src/backends-gpu.md)).
+- Qwen4-35B-A3B Q8_0 decodes about 3% faster on two MI50s at `--dtype int8` ([GPU kernels](docs/src/backends-gpu.md)).
+- Qwen4-35B-A3B Q8_0 decodes about 6% faster again on two MI50s at `--dtype int8` ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q4_K_M decodes about 36% faster on two MI50s, and Qwen3.6-35B-A3B Q4_K_M about 23% ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q4_K_M prompts read 2 to 4.5% faster at int8 on two MI50s over ROCm, with wider routed expert stores ([kernel](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q4_K_M decodes up to about 2% faster at int8 on two MI50s over ROCm ([GPU kernels](docs/src/backends-gpu.md)).

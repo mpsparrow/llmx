@@ -968,6 +968,8 @@ public:
     // While on, the ops recorded need not run in order, the caller's promise that none of them reads or writes what another writes; turned off, everything recorded before runs before what follows.
     // A rerun of many independent state layers records them so (docs/SPECULATIVE.md, section 7); a backend that computes as it records ignores it.
     virtual void unordered(bool on) { (void)on; }
+    // Whether a device runs the generic kernels and the file's weight layouts in place of its kernel set (--kernels generic), the reference path; a set gives its bits.
+    virtual void generic_kernels(bool on) { (void)on; }
 
     // The generated tokens a decode pass's products read each weight once for, past which another row costs a weight read of its own: what drafts ride on beside other requests' rows (docs/SPECULATIVE.md, section 3).
     virtual size_t decode_columns() const { return 1; }
@@ -984,9 +986,9 @@ public:
     virtual std::optional<size_t> memory_available() const { return std::nullopt; }
 
     // What adopting a matrix of this quant type and shape keeps resident on this backend: its bytes, and any copy the backend makes of it, so a fit counts it.
-    // `product` is a matrix a matrix product reads as its weights, as opposed to a gathered table, a norm or a routed expert stack.
-    virtual size_t resident_bytes(uint32_t type, size_t nin, size_t rows, size_t bytes, bool product) const {
-        (void)type; (void)nin; (void)rows; (void)product;
+    // `repack` is a product matrix its role lets a load repack in place into a kernel's record layout (Role::repack), priced at that layout's bytes.
+    virtual size_t resident_bytes(uint32_t type, size_t nin, size_t rows, size_t bytes, bool repack) const {
+        (void)type; (void)nin; (void)rows; (void)repack;
         return bytes;
     }
     // The bytes alloc takes for a buffer of `bytes` as the device rounds it, so a fit counts what each cache buffer takes.
@@ -995,6 +997,12 @@ public:
     virtual std::optional<size_t> allocation_limit() const { return std::nullopt; }
     // Makes the copy resident_bytes counts for a product matrix of `rows` rows of `nin`, once as the model is built, so no pass makes it; later writes into the matrix keep it current.
     virtual void prepare_matrix(WeightView weight, size_t nin, size_t rows) { (void)weight; (void)nin; (void)rows; }
+    // Repacks a marked product matrix in place into the layout resident_bytes priced once its rows are whole, at once or at the write that completes a streamed upload.
+    // Says whether the matrix takes that layout; a repacked matrix takes no later writes.
+    virtual bool repack_matrix(WeightView weight, size_t nin, size_t rows) { (void)weight; (void)nin; (void)rows; return false; }
+    // The dtype a run's products take on this backend, given before its fit and its build, so a copy only that dtype reads is counted and made for that run alone, and not at all without `copies`.
+    // Returns whether the backend counts and makes such copies under these settings, none by default.
+    virtual bool set_run_dtype(Dtype dtype, bool copies) { (void)dtype; (void)copies; return false; }
 
     // Host memory the backend holds for its own use, such as staging for uploads, which counts against the host rather than against memory_available().
     virtual size_t host_resident() const { return 0; }
@@ -1256,6 +1264,8 @@ public:
     struct IndexArgs {
         size_t heads, dim, rope_dim, compression, budget;
         float eps;
+        // The most positions a row may see and still take every one: all its groups fit the budget, so its ids are its visible positions in order.
+        size_t whole() const { return (budget / compression + 1) * compression - 1; }
     };
     // Q is already normalized and rotated; the groups each view's rows complete are pooled first (pool_kv), and every complete group's pooled key is read from the auxiliary blocks.
     // Output is U32 token IDs in chronological order, padded with UINT32_MAX to budget + compression - 1 per row; equal scores prefer the earlier group.
@@ -1271,7 +1281,8 @@ public:
 
     // Causal GQA over chronological unique U32 IDs, id_stride slots per query and id group in view order; padding and IDs outside the causal prefix are ignored, and an empty selection yields zeros.
     // A row's groups of ids are group-major, KV head h reading group h / (n_head_kv / groups), and an id names block_size positions in order (Op::sparse_attention_blocks where either is above 1).
-    virtual void sparse_attention(CSlice, size_t, const KVView*, size_t, CSlice, size_t, Slice, int, int, int, size_t /*groups*/ = 1, size_t /*block_size*/ = 1) {
+    virtual void sparse_attention(CSlice, size_t, const KVView*, size_t, CSlice, size_t, Slice, int, int, int, size_t /*groups*/ = 1, size_t /*block_size*/ = 1,
+                                  size_t /*dense*/ = 0) {
         lacks(Op::sparse_attention);
     }
 
