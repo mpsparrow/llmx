@@ -7335,7 +7335,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     const bool sel_stats_ = std::getenv("LLMX_SEL_STATS") != nullptr;   // mi50-qwen4 debug: prompt rows' selection overlap (sparse_attention)
     const bool qsa_prep_on_ = !std::getenv("LLMX_NO_QSA_PREP");   // mi50-qwen4: a QSA layer's norm-ropes and KV write as one launch (qsa_prep)
     const bool gated_merge_on_ = !std::getenv("LLMX_NO_GATED_MERGE");   // mi50-qwen4: the output gate in the sparse merge (sparse_attention_gated)
-    const bool fused_step_on_ = !std::getenv("LLMX_NO_FUSED_STEP");   // mi50-qwen4: the fused step's gate/up and down as one launch (moe_step)
+    const bool fused_step_on_ = std::getenv("LLMX_FUSED_STEP") != nullptr;   // mi50-qwen4: the fused step's gate/up and down as one launch (moe_step); opt-in: tg128 121.5 off vs 120.2 on (tools/mi50/README.md)
     const bool fused_pre_on_ = std::getenv("LLMX_FUSED_PRE") != nullptr;   // mi50-qwen4: the fused step's down loads its weights before the wait (down_pre); opt-in, slower than v1 (tools/mi50/README.md)
     std::array<typename Api::Function, kKernels> kernels_{};
     std::array<typename Api::Event, kEvents> events_{};

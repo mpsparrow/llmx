@@ -5014,13 +5014,14 @@ extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(floa
     float s[16];
 #pragma unroll
     for (unsigned ii = 0; ii < 16u; ++ii) s[ii] = fresh ? 0.0f : st[src + (unsigned long long)(part * 16u + ii) * 128u];
-    // Staging: 16 groups of 8 lanes, token g / 2, its q (even g) or k row, a lane 16 contiguous values.
+    // Staging: 16 groups of 8 lanes, token g / 2, its q (even g) or k row, a lane 16 contiguous values. A stage's global reads are
+    // issued before the stage before it is taken, and a token's q and k values are read from shared memory during the token before.
     const unsigned g = lid >> 3, tok = g >> 1;
     const bool is_k = (g & 1u) != 0u;
-    for (unsigned t0 = 0; t0 < nq; t0 += kTb) {
+    float x[16];
+    float gb = 0.0f, ga = 0.0f, vx = 0.0f;
+    const auto load = [&](unsigned t0) {
         const unsigned n = nq - t0 < kTb ? nq - t0 : kTb;
-        float x[16];
-        float gb = 0.0f, ga = 0.0f, vx = 0.0f;
         if (tok < n) {
             const float* in = u + (unsigned long long)(row0 + t0 + tok) * C + (is_k ? qk : 0u) + kh * 128u + part * 16u;
 #pragma unroll
@@ -5034,10 +5035,12 @@ extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(floa
             gb = bb[r * v_heads + j];
             ga = alpha[r * v_heads + j];
         }
-        {
-            const unsigned t = lid >> 4, cc = blk * kCols + (lid & 15u);
-            if (t < n) vx = u[(unsigned long long)(row0 + t0 + t) * C + 2u * qk + j * 128u + cc];
-        }
+        const unsigned t = lid >> 4, cc = blk * kCols + (lid & 15u);
+        if (t < n) vx = u[(unsigned long long)(row0 + t0 + t) * C + 2u * qk + j * 128u + cc];
+    };
+    if (nq) load(0);
+    for (unsigned t0 = 0; t0 < nq; t0 += kTb) {
+        const unsigned n = nq - t0 < kTb ? nq - t0 : kTb;
         if (tok < n) {
             float ss = 0.0f;
 #pragma unroll
@@ -5060,14 +5063,23 @@ extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(floa
         }
         if ((lid >> 4) < n) vs[lid >> 4][lid & 15u] = vx;
         __syncthreads();
+        if (t0 + kTb < nq) load(t0 + kTb);
+        float kc[16], qc[16];
+#pragma unroll
+        for (unsigned ii = 0; ii < 16u; ii += 4u) {
+            const float4 kf = *(const float4*)&kn[0][part * 20u + ii], qf = *(const float4*)&qn[0][part * 20u + ii];
+            kc[ii] = kf.x, kc[ii + 1] = kf.y, kc[ii + 2] = kf.z, kc[ii + 3] = kf.w;
+            qc[ii] = qf.x, qc[ii + 1] = qf.y, qc[ii + 2] = qf.z, qc[ii + 3] = qf.w;
+        }
         for (unsigned t = 0; t < n; ++t) {
-            const float decay = decays[t];
-            float kc[16], qc[16];
+            const float decay = decays[t], bt = betas[t], vt = vs[t][lid >> 3];
+            float kx[16], qx[16];
+            const unsigned tn = t + 1u < n ? t + 1u : t;
 #pragma unroll
             for (unsigned ii = 0; ii < 16u; ii += 4u) {
-                const float4 kf = *(const float4*)&kn[t][part * 20u + ii], qf = *(const float4*)&qn[t][part * 20u + ii];
-                kc[ii] = kf.x, kc[ii + 1] = kf.y, kc[ii + 2] = kf.z, kc[ii + 3] = kf.w;
-                qc[ii] = qf.x, qc[ii + 1] = qf.y, qc[ii + 2] = qf.z, qc[ii + 3] = qf.w;
+                const float4 kf = *(const float4*)&kn[tn][part * 20u + ii], qf = *(const float4*)&qn[tn][part * 20u + ii];
+                kx[ii] = kf.x, kx[ii + 1] = kf.y, kx[ii + 2] = kf.z, kx[ii + 3] = kf.w;
+                qx[ii] = qf.x, qx[ii + 1] = qf.y, qx[ii + 2] = qf.z, qx[ii + 3] = qf.w;
             }
             float mp = 0.0f;
 #pragma unroll
@@ -5076,7 +5088,7 @@ extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(floa
                 mp = fmaf(s[ii], kc[ii], mp);
             }
             const float m = lanes8(mp);
-            const float d = betas[t] * (vs[t][lid >> 3] + -m);
+            const float d = bt * (vt + -m);
             float op = 0.0f;
 #pragma unroll
             for (unsigned ii = 0; ii < 16u; ++ii) {
@@ -5085,6 +5097,8 @@ extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(floa
             }
             const float res = lanes8(op);
             if (part == 0u) o[(unsigned long long)(row0 + t0 + t) * v_heads * 128u + j * 128u + c] = res;
+#pragma unroll
+            for (unsigned ii = 0; ii < 16u; ++ii) kc[ii] = kx[ii], qc[ii] = qx[ii];
         }
         __syncthreads();
     }
