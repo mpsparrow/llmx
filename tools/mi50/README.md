@@ -101,7 +101,8 @@ Results as measured, one line a change (switches in `backend_core.hpp`; "opt-in"
   are 16-lane broadcast loads from global (W, gamma Q, decayed K per column block), which the address units serialize.
 - **Q8_0 prompt tile 128 x 128** (`llmx_q8_0_tile8_big`, 8 x 8 a thread, double-buffered, opt-in `LLMX_Q8BIG`): bit for bit the tall
   tile's, but 16.8 vs 18.7 TOPS (512 x 12288 x 2048), 10.2 vs 13.9 (512 x 2048 x 4096): 199 registers, one wave a SIMD.
-  (`tilebench.cpp` times a tile from a built module.) The tall tile runs at ~35% of the int8 peak.
+  (`tilebench.cpp` times a tile from a built module.) The same at 128 x 64, 8 x 4 a thread, two blocks a CU (`_db`, 127
+  registers): 17.7 vs 18.9 and 12.4 vs 14.0 TOPS. Both removed; the tall tile runs at ~35% of the int8 peak, apparently its ceiling here.
 - **Fused MoE step** (one launch, up blocks then down blocks behind a counter): v1 on, tg128 112.5 -> 120.6 (single runs);
   v2 (`down_pre`, the down blocks' weights loaded before the wait, opt-in `LLMX_FUSED_PRE`) 108.0, slower.
 - **Online-softmax rescale skipped below the running maximum** (`attention_vec`, `sparse_vec_grouped`): exp(0) = 1, the same bits.

@@ -3724,14 +3724,16 @@ __device__ inline void sparse_vec_grouped(const float* Q, float* O, const void* 
         l[g] = 0.0f;
     }
     const int start = min(split * chunk, stride), end = start + min(chunk, stride - start);
-    for (int slot = start + stream; slot < end; slot += STREAMS) {
-        const unsigned id = slot_token(row_ids, shift, slot, len);
-        if (id >= (unsigned)len) continue;
-        const int t = (int)id;
-        const unsigned long long at = (((unsigned long long)blocks[t / bt] * heads_kv + kvh) * bt + t % bt) * DIM + d0;
-        float k8[8], v8[8];
-        load8(kc, at, k_half, k8);
-        load8(vc, at, v_half, v8);
+    // mi50-qwen4: a split's ids staged in shared memory once and each stream's next K and V rows loaded while it takes the current
+    // ones (16-bit caches, shift 0, the prompt's 256-id splits), where every slot waited on its id and then its rows; the same
+    // arithmetic in the same order, so the same bits.
+    __shared__ unsigned sid[512];
+    const bool staged = shift == 0u && k_half && v_half && end - start <= 512;
+    if (staged) {
+        for (int i = lid; i < end - start; i += kThreads) sid[i] = row_ids[start + i];
+        __syncthreads();
+    }
+    const auto take = [&](const float* k8, const float* v8) {
 #pragma unroll
         for (int g = 0; g < G; ++g) {
             float part = 0.0f;
@@ -3750,7 +3752,48 @@ __device__ inline void sparse_vec_grouped(const float* Q, float* O, const void* 
                 for (int e = 0; e < 8; ++e) acc[g][e] = fmaf(w, v8[e], acc[g][e]);
             }
         }
-    }
+    };
+    if (staged) {
+        const auto fetch = [&](int slot, uint4& kw, uint4& vw) {
+            const unsigned id = sid[slot - start];
+            if (id >= (unsigned)len) return false;
+            const int t = (int)id;
+            const unsigned long long at = (((unsigned long long)blocks[t / bt] * heads_kv + kvh) * bt + t % bt) * DIM + d0;
+            kw = *(const uint4*)((const __half*)kc + at);
+            vw = *(const uint4*)((const __half*)vc + at);
+            return true;
+        };
+        const auto unpack = [](const uint4& w, float v[8]) {
+            const unsigned words[4] = {w.x, w.y, w.z, w.w};
+            for (int k = 0; k < 4; ++k) {
+                v[2 * k] = __half2float(__ushort_as_half((unsigned short)(words[k] & 0xffff)));
+                v[2 * k + 1] = __half2float(__ushort_as_half((unsigned short)(words[k] >> 16)));
+            }
+        };
+        uint4 kw = make_uint4(0, 0, 0, 0), vw = kw, kn = kw, vn = kw;
+        int slot = start + stream;
+        bool ok = slot < end && fetch(slot, kw, vw);
+        for (; slot < end; slot += STREAMS) {
+            const bool okn = slot + STREAMS < end && fetch(slot + STREAMS, kn, vn);
+            if (ok) {
+                float k8[8], v8[8];
+                unpack(kw, k8);
+                unpack(vw, v8);
+                take(k8, v8);
+            }
+            kw = kn, vw = vn, ok = okn;
+        }
+    } else
+        for (int slot = start + stream; slot < end; slot += STREAMS) {
+            const unsigned id = slot_token(row_ids, shift, slot, len);
+            if (id >= (unsigned)len) continue;
+            const int t = (int)id;
+            const unsigned long long at = (((unsigned long long)blocks[t / bt] * heads_kv + kvh) * bt + t % bt) * DIM + d0;
+            float k8[8], v8[8];
+            load8(kc, at, k_half, k8);
+            load8(vc, at, v_half, v8);
+            take(k8, v8);
+        }
     if (lid == stream * LANES)
 #pragma unroll
         for (int g = 0; g < G; ++g) {
