@@ -3838,6 +3838,128 @@ __device__ inline void sparse_vec_grouped(const float* Q, float* O, const void* 
 LLMX_SPARSE_VEC_GROUPED(llmx_sparse_attention_vec_g4, 128, 4)
 LLMX_SPARSE_VEC_GROUPED(llmx_sparse_attention_vec256_g4, 256, 4)
 
+#if GPU_WAVE == 64
+// mi50-qwen4: a prompt's sparse attention over all 8 query heads of a KV head (256 wide, 16-bit cache, shift-0 ids): a block a
+// (row, KV head, split), a wave a stream of slots, a lane 4 dimensions of each head. A selected position's K and V rows are read
+// once for the 8 heads (the G4 build reads them twice) as one 512-byte row a wave, and the next slot's rows load while the
+// current ones are taken; a head's dot is the lanes' 4-term chains summed by row (DPP) and over the 4 rows (readlane), so the
+// softmax runs on wave-uniform values. Its partials are sparse_vec_grouped's layout (llmx_sparse_attention_vec_merge256*).
+// A prompt's bits differ from the per-head kernels' (decode keeps those).
+extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_sparse_attention_vec256_g8w(const float* Q, float* O, const void* kc, const void* vc, const int* table,
+                                                                                           const int* firsts, const int* ends, int n_head, int heads_kv, int bt, int k_half,
+                                                                                           int v_half, float scale, int nsplit, int chunk, float* partials,
+                                                                                           const unsigned* ids, int stride, unsigned shift, int groups) {
+    constexpr int G = 8, DIM = 256, STREAMS = kThreads / 64;
+    __shared__ float ms[G][STREAMS], ls[G][STREAMS];
+    __shared__ float accs[STREAMS * DIM];
+    __shared__ unsigned sid[512];
+    const int split = blockIdx.x % nsplit, rg = blockIdx.x / nsplit, r = rg / (n_head / G), h0 = rg % (n_head / G) * G, kvh = h0 / (n_head / heads_kv);
+    const int len = ends[r];
+    if (len == 0) return;
+    const int lid = threadIdx.x, stream = lid >> 6, lane = lid & 63, d0 = lane * 4;
+    const int* blocks = table + firsts[r];
+    const unsigned* row_ids = slot_ids(ids, r, kvh, heads_kv, groups, stride, shift);
+    float qv[G][4], acc[G][4], m[G], l[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float4 qq = *(const float4*)(Q + ((unsigned long long)r * n_head + h0 + g) * DIM + d0);
+        qv[g][0] = qq.x, qv[g][1] = qq.y, qv[g][2] = qq.z, qv[g][3] = qq.w;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[g][e] = 0.0f;
+        m[g] = -INFINITY;
+        l[g] = 0.0f;
+    }
+    const float scale2 = scale * 1.4426950408889634f;   // scores in base-2 units, each exponential one v_exp_f32
+    const int start = min(split * chunk, stride), end = start + min(chunk, stride - start);
+    for (int i = lid; i < end - start; i += kThreads) sid[i] = row_ids[start + i];
+    __syncthreads();
+    const auto fetch = [&](int slot, uint2& kw, uint2& vw) {
+        const unsigned id = sid[slot - start];
+        if (id >= (unsigned)len) return false;
+        const int t = (int)id;
+        const unsigned long long at = (((unsigned long long)blocks[t / bt] * heads_kv + kvh) * bt + t % bt) * DIM + d0;
+        kw = *(const uint2*)((const __half*)kc + at);
+        vw = *(const uint2*)((const __half*)vc + at);
+        return true;
+    };
+    const auto unpack = [](const uint2& w, float v[4]) {
+        v[0] = __half2float(__ushort_as_half((unsigned short)(w.x & 0xffff)));
+        v[1] = __half2float(__ushort_as_half((unsigned short)(w.x >> 16)));
+        v[2] = __half2float(__ushort_as_half((unsigned short)(w.y & 0xffff)));
+        v[3] = __half2float(__ushort_as_half((unsigned short)(w.y >> 16)));
+    };
+    uint2 kw = make_uint2(0, 0), vw = kw, kn = kw, vn = kw;
+    int slot = start + stream;
+    bool ok = slot < end && fetch(slot, kw, vw);
+    for (; slot < end; slot += STREAMS) {
+        const bool okn = slot + STREAMS < end && fetch(slot + STREAMS, kn, vn);
+        if (ok) {
+            float k4[4], v4[4];
+            unpack(kw, k4);
+            unpack(vw, v4);
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                float p = fmaf(qv[g][3], k4[3], fmaf(qv[g][2], k4[2], fmaf(qv[g][1], k4[1], qv[g][0] * k4[0])));
+                p += __int_as_float(lane_xor_quad<1>(__float_as_int(p)));
+                p += __int_as_float(lane_xor_quad<2>(__float_as_int(p)));
+                p += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(p), 0x141, 0xF, 0xF, false));
+                p += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(p), 0x140, 0xF, 0xF, false));
+                const float sc = ((__int_as_float((int)lane_at(__float_as_uint(p), 0)) + __int_as_float((int)lane_at(__float_as_uint(p), 16))) +
+                                  (__int_as_float((int)lane_at(__float_as_uint(p), 32)) + __int_as_float((int)lane_at(__float_as_uint(p), 48)))) * scale2;
+                if (sc > m[g]) {
+                    const float corr = __builtin_amdgcn_exp2f(m[g] - sc);
+                    l[g] = fmaf(l[g], corr, 1.0f);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[g][e] = fmaf(1.0f, v4[e], acc[g][e] * corr);
+                    m[g] = sc;
+                } else {
+                    const float w = __builtin_amdgcn_exp2f(sc - m[g]);
+                    l[g] += w;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[g][e] = fmaf(w, v4[e], acc[g][e]);
+                }
+            }
+        }
+        kw = kn, vw = vn, ok = okn;
+    }
+    // The maxima back to natural units for the merges (a stream that saw nothing keeps -inf).
+    if (lane == 0)
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            ms[g][stream] = m[g] * 0.69314718055994531f;
+            ls[g][stream] = l[g];
+        }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        *(float4*)&accs[stream * DIM + d0] = make_float4(acc[g][0], acc[g][1], acc[g][2], acc[g][3]);
+        __syncthreads();
+        if (lid < DIM) {
+            const unsigned long long rh = (unsigned long long)r * n_head + h0 + g;
+            float M = ms[g][0];
+            for (int i = 1; i < STREAMS; ++i) M = fmaxf(M, ms[g][i]);
+            float L = 0.0f, A = 0.0f;
+            for (int i = 0; i < STREAMS; ++i) {
+                if (isinf(ms[g][i])) continue;
+                const float c = expf(ms[g][i] - M);
+                L = fmaf(ls[g][i], c, L);
+                A = fmaf(accs[i * DIM + lid], c, A);
+            }
+            if (nsplit == 1) {
+                O[rh * DIM + lid] = !(L > 0.0f) ? 0.0f : A / L;
+            } else {
+                float* out = partials + (rh * nsplit + split) * (DIM + 2);
+                out[2 + lid] = A;
+                if (lid == 0) {
+                    out[0] = M;
+                    out[1] = L;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 // The splits of one (row, head) merged (the Vulkan split merge's order, attention_merge.comp): the largest maximum, then the sums in split order, a split without tokens weighing nothing.
 // SPARSE gives zeros for a row whose splits saw no selected id.
 // mi50-qwen4: with `gate` (Qwen4's output gate, a head's 256 values at row * gs + head * ghs) the merged value takes llmx_sigmoid_mul's factor
