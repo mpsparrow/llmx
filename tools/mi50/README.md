@@ -83,6 +83,30 @@ and merges it into `mi50-qwen4`; build and run the gates before pushing the merg
 
 | decode sparse attention on 64-id splits (calls of at most 16 rows; prompts keep 256) | Qwen4's 16 heads x 9 splits were 144 blocks of per-slot load chains: once ~250 tokens are generated (attention reads them all, the prompt through its selection) 56 + 5 us a layer -> 27 + 11 us; tg400 after a 512 prompt 113.8 -> 115.1 tok/s, tg128 -0.3% |
 
+## Overnight 2026-12-07 (upstream `gate/stack175` merged; build72 / build73 against the 12-07 production binary `buildp7`)
+
+Results as measured, one line a change (switches in `backend_core.hpp`; "opt-in" ones are off by default):
+
+- **Scratch planner** (`qwen4exp`: `dense_attention` only for a dense MTP block): Qwen4's MTP block is QSA (compress ratio 4), so the
+  dense rows' partials (rows x 16 heads x 64 splits x 258 floats, ~1 MiB a prompt row) were reserved for nothing. KV capacity at
+  production's flags: ubatch 512 224192 -> 262144 tokens (the model's limit), 1024 172608 -> 245760, 1536 -> 229376.
+- **Indexer scores of a call's rows in one kernel** (`llmx_kv_index_scores16`, `LLMX_NO_SCORES16`): first build (8 groups a block, q
+  staged per block) slower than the per-row kernel at 32k (904 vs 975 tok/s prompt, everything else equal): 128 blocks, one LDS
+  read per FMA. Reworked: 4 groups a team, each LDS read feeds 4 FMAs, 32 groups a block (see below for its numbers).
+- **Selection 64 rows a call** (`LLMX_SELECT_ROWS`, default 64 from 16): 893 -> 904 tok/s at 32k (+1%).
+- **Selection overlap** (`LLMX_SEL_STATS`, 16k prompt): the union of 8 / 16 / 32 consecutive rows' selections is 2.3-2.8x / 2.9-3.6x /
+  3.6-4.5x one row's 2049 positions, so a union tile would attend 2.5x the positions: not built.
+- **Chunked gated delta rule** (`llmx_gdn_chunk_prep` / `_scan`, 32-token chunks, opt-in `LLMX_GDN_CHUNK`): correct (prompt ppl
+  4.4595 vs 4.4856 token rule vs 4.4606 production, one 4096 window) but pp512 1596 -> 1476 tok/s: the scan's per-chunk products
+  are 16-lane broadcast loads from global (W, gamma Q, decayed K per column block), which the address units serialize.
+- **Q8_0 prompt tile 128 x 128** (`llmx_q8_0_tile8_big`, 8 x 8 a thread, double-buffered, opt-in `LLMX_Q8BIG`): bit for bit the tall
+  tile's, but 16.8 vs 18.7 TOPS (512 x 12288 x 2048), 10.2 vs 13.9 (512 x 2048 x 4096): 199 registers, one wave a SIMD.
+  (`tilebench.cpp` times a tile from a built module.) The tall tile runs at ~35% of the int8 peak.
+- **Fused MoE step** (one launch, up blocks then down blocks behind a counter): v1 on, tg128 112.5 -> 120.6 (single runs);
+  v2 (`down_pre`, the down blocks' weights loaded before the wait, opt-in `LLMX_FUSED_PRE`) 108.0, slower.
+- **Online-softmax rescale skipped below the running maximum** (`attention_vec`, `sparse_vec_grouped`): exp(0) = 1, the same bits.
+- Decode perplexity build72 5.6131 vs 5.6052 production; drafting identity (DM 3 and 5) identical.
+
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 
 | phase ends at (us from the first block's start) | median | last block |
