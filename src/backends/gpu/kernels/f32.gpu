@@ -4805,6 +4805,214 @@ extern "C" __global__ void __launch_bounds__(64) llmx_gated_delta_rule_short_v4(
     gated_delta_rule_v4(o, u, alpha, bb, a, dt_bias, st, tab, C, k_heads, v_heads, k_dim, v_dim, slot, blocks, scale, eps, blockIdx.x);
 }
 
+// mi50-qwen4: the gated delta rule of a prompt in chunks of 32 tokens (flash-linear-attention's chunk form), K and V heads of 128.
+// With g the log decay, G its running sum within a chunk, gamma = exp(G), and S0 the state at the chunk's start, the rule's
+// d_r = beta_r (v_r - gamma_r S0^T k_r - sum_{s<r} exp(G_r - G_s) (k_r . k_s) d_s) is D = U - W S0 with T = (I + A)^-1,
+// A[r][s] = beta_r (k_r . k_s) exp(G_r - G_s) (s < r), U = T diag(beta) V, W = T diag(beta gamma) K; then
+// O = diag(gamma) Q S0 + (QK^T o exp(G_r - G_s), s <= r) D and S1 = gamma_n S0 + (K o exp(G_n - G))^T D.
+// llmx_gdn_chunk_prep writes W, U, gamma Q, the decayed K, the masked QK and gamma_n of a (chunk, V head); llmx_gdn_chunk_scan walks
+// a view's chunks in order for 16 V columns of a head, its state slice in shared memory. A prompt's bits differ from the token
+// rule's (decode and drafting stay on it); a decay below exp(-88) counts as exp(-88) rather than 0.
+constexpr unsigned kGdnC = 32, kGdnPer = 4u * kGdnC * 128u + kGdnC * kGdnC + 4u;   // a chunk's tokens; a (chunk, head)'s scratch floats
+extern "C" __global__ void __launch_bounds__(256) llmx_gdn_chunk_prep(float* scratch, const float* u, const float* alpha, const float* bb, const float* a,
+                                                                      const float* dt_bias, const unsigned* chunks, unsigned C, unsigned k_heads, unsigned v_heads,
+                                                                      float scale, float eps) {
+    __shared__ __attribute__((aligned(16))) float Ks[kGdnC][132];
+    __shared__ __attribute__((aligned(16))) float Ts[kGdnC][36];
+    __shared__ float G[kGdnC], beta[kGdnC], qinv[kGdnC], sp[8][kGdnC];
+    const unsigned ci = blockIdx.x / v_heads, j = blockIdx.x - ci * v_heads, kh = j % k_heads, t = threadIdx.x;
+    const unsigned row = chunks[2 * ci], n = chunks[2 * ci + 1], qk = k_heads * 128u;
+    float* out = scratch + ((unsigned long long)ci * v_heads + j) * kGdnPer;
+    float* W = out;
+    float* U = out + 4096;
+    float* Qg = out + 8192;
+    float* Kd = out + 12288;
+    float* QK = out + 16384;
+    // Eight lanes a token: its q and k rows' squares, the k row normed into Ks, the q row held for gamma Q.
+    const unsigned r8 = t >> 3, sg = t & 7u;
+    float qv[16], kv[16];
+    {
+        const float* ur = u + (unsigned long long)(row + r8) * C + kh * 128u + sg * 16u;
+        float sq = 0.0f, sk = 0.0f;
+#pragma unroll
+        for (unsigned i = 0; i < 16u; i += 4u) {
+            const float4 q4 = r8 < n ? *(const float4*)(ur + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 k4 = r8 < n ? *(const float4*)(ur + qk + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+            qv[i] = q4.x, qv[i + 1] = q4.y, qv[i + 2] = q4.z, qv[i + 3] = q4.w;
+            kv[i] = k4.x, kv[i + 1] = k4.y, kv[i + 2] = k4.z, kv[i + 3] = k4.w;
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) sq = fmaf(qv[i], qv[i], sq), sk = fmaf(kv[i], kv[i], sk);
+        const float ki = 1.0f / sqrtf(lanes8(sk) + eps), qi = 1.0f / sqrtf(lanes8(sq) + eps);
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) kv[i] *= ki, qv[i] = qv[i] * qi * scale;
+#pragma unroll
+        for (unsigned i = 0; i < 16u; i += 4u) *(float4*)&Ks[r8][sg * 16u + i] = make_float4(kv[i], kv[i + 1], kv[i + 2], kv[i + 3]);
+        if (sg == 0) qinv[r8] = qi * scale;
+    }
+    if (t < kGdnC) {
+        float b = 0.0f, g = 0.0f;
+        if (t < n) {
+            const unsigned long long r = row + t;
+            b = 1.0f / (1.0f + expf(-bb[r * v_heads + j]));
+            const float xg = alpha[r * v_heads + j] + dt_bias[j];
+            const float spl = xg > 20.0f ? xg : log1p_of(expf(xg));
+            g = fmaxf(a[j] * spl, -88.0f);
+        }
+        beta[t] = b;
+        G[t] = g;
+    }
+    __syncthreads();
+    if (t == 0)
+        for (unsigned i = 1; i < kGdnC; ++i) G[i] += G[i - 1];
+    __syncthreads();
+    const float Gn = G[n - 1u];
+    {
+        const float eg = expf(G[r8]), ed = expf(Gn - G[r8]);
+#pragma unroll
+        for (unsigned i = 0; i < 16u; i += 4u) {
+            *(float4*)(Qg + r8 * 128u + sg * 16u + i) = make_float4(qv[i] * eg, qv[i + 1] * eg, qv[i + 2] * eg, qv[i + 3] * eg);
+            *(float4*)(Kd + r8 * 128u + sg * 16u + i) = make_float4(kv[i] * ed, kv[i + 1] * ed, kv[i + 2] * ed, kv[i + 3] * ed);
+        }
+    }
+    if (t == 0) out[16384 + kGdnC * kGdnC] = expf(Gn);
+    // K K^T and Q K^T, row i = t / 8 against rows t % 8 + 8 m: A (beta, decay, strictly lower; the diagonal 1 that T starts from) and the masked QK.
+    {
+        const unsigned i = r8;
+        float ak[4] = {0.f, 0.f, 0.f, 0.f}, aq[4] = {0.f, 0.f, 0.f, 0.f};
+        const float* qr = u + (unsigned long long)(row + (i < n ? i : 0u)) * C + kh * 128u;
+#pragma unroll 4
+        for (unsigned d = 0; d < 128u; d += 4u) {
+            const float4 ki = *(const float4*)&Ks[i][d];
+            const float4 qi = *(const float4*)(qr + d);
+#pragma unroll
+            for (unsigned m = 0; m < 4u; ++m) {
+                const float4 kj = *(const float4*)&Ks[sg + 8u * m][d];
+                ak[m] = fmaf(ki.x, kj.x, fmaf(ki.y, kj.y, fmaf(ki.z, kj.z, fmaf(ki.w, kj.w, ak[m]))));
+                aq[m] = fmaf(qi.x, kj.x, fmaf(qi.y, kj.y, fmaf(qi.z, kj.z, fmaf(qi.w, kj.w, aq[m]))));
+            }
+        }
+#pragma unroll
+        for (unsigned m = 0; m < 4u; ++m) {
+            const unsigned s = sg + 8u * m;
+            const float e = s <= i ? expf(G[i] - G[s]) : 0.0f;
+            Ts[i][s] = s < i ? beta[i] * ak[m] * e : s == i ? 1.0f : 0.0f;
+            QK[i * kGdnC + s] = i < n ? aq[m] * qinv[i] * e : 0.0f;
+        }
+    }
+    __syncthreads();
+    // T = (I + A)^-1 a row at a time, in place: row i's sums read A's row i and T's rows before it, eight lanes a column.
+    {
+        const unsigned jc = t & 31u, qq = t >> 5;
+        for (unsigned i = 1; i < n; ++i) {
+            float p = 0.0f;
+            for (unsigned k = jc + qq; k < i; k += 8u) p = fmaf(Ts[i][k], Ts[k][jc], p);
+            sp[qq][jc] = p;
+            __syncthreads();
+            if (t < kGdnC && jc < i) Ts[i][jc] = -(((sp[0][jc] + sp[1][jc]) + (sp[2][jc] + sp[3][jc])) + ((sp[4][jc] + sp[5][jc]) + (sp[6][jc] + sp[7][jc])));
+            __syncthreads();
+        }
+    }
+    // W = T diag(beta gamma) K, then U = T diag(beta) V, a lane a column d and 16 rows.
+    const unsigned d = t & 127u, rh = t >> 7;
+    for (unsigned pass = 0; pass < 2u; ++pass) {
+        for (unsigned s = rh; s < kGdnC; s += 2u) {
+            const float v = pass == 0 ? Ks[s][d] * (beta[s] * expf(G[s])) : (s < n ? beta[s] * u[(unsigned long long)(row + s) * C + 2u * qk + j * 128u + d] : 0.0f);
+            Ks[s][d] = v;
+        }
+        __syncthreads();
+        float acc[16];
+#pragma unroll
+        for (unsigned m = 0; m < 16u; ++m) acc[m] = 0.0f;
+#pragma unroll 2
+        for (unsigned s = 0; s < kGdnC; s += 4u) {
+            const float k0 = Ks[s][d], k1 = Ks[s + 1][d], k2 = Ks[s + 2][d], k3 = Ks[s + 3][d];
+#pragma unroll
+            for (unsigned m = 0; m < 16u; ++m) {
+                const float4 tr = *(const float4*)&Ts[rh + 2u * m][s];
+                acc[m] = fmaf(tr.x, k0, fmaf(tr.y, k1, fmaf(tr.z, k2, fmaf(tr.w, k3, acc[m]))));
+            }
+        }
+        float* dst = pass == 0 ? W : U;
+#pragma unroll
+        for (unsigned m = 0; m < 16u; ++m) dst[(rh + 2u * m) * 128u + d] = acc[m];
+        __syncthreads();
+    }
+}
+
+// A block a (view, V head, 16 V columns): the view's chunks in order, the state's 128 x 16 slice in shared memory, each pass
+// D = U - W S, O = gamma Q S + QK D, S = gamma_n S + Kd^T D; a lane a column and two rows of D and O, then eight rows of S.
+extern "C" __global__ void __launch_bounds__(256) llmx_gdn_chunk_scan(float* o, const float* scratch, float* st, const unsigned* tab, unsigned v_heads,
+                                                                      unsigned long long slot) {
+    __shared__ __attribute__((aligned(16))) float Ss[128][16];
+    __shared__ float Ds[kGdnC][17];
+    const unsigned per_view = v_heads * 8u, v = blockIdx.x / per_view, rest = blockIdx.x - v * per_view, j = rest >> 3, cb = (rest & 7u) * 16u;
+    const unsigned t = threadIdx.x, c = t & 15u, rg = t >> 4;
+    unsigned c0 = 0;
+    for (unsigned w = 0; w < v; ++w) c0 += (tab[2 + 5 * w] + kGdnC - 1u) / kGdnC;
+    const unsigned row0 = tab[1 + 5 * v], nq = tab[2 + 5 * v];
+    const bool fresh = tab[3 + 5 * v] == 0u;
+    const unsigned long long matrix = (unsigned long long)j * 128u * 128u + cb + c;
+    const unsigned long long src = tab[4 + 5 * v] * slot + matrix, dst = tab[5 + 5 * v] * slot + matrix;
+    // Lane (c, rg) holds state rows 8 rg .. 8 rg + 7 of column c across the passes; the shared copy feeds the products.
+    float s[8];
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) {
+        s[i] = fresh ? 0.0f : st[src + (unsigned long long)(8u * rg + i) * 128u];
+        Ss[8u * rg + i][c] = s[i];
+    }
+    __syncthreads();
+    for (unsigned k0 = 0, ci = c0; k0 < nq; k0 += kGdnC, ++ci) {
+        const unsigned n = nq - k0 < kGdnC ? nq - k0 : kGdnC;
+        const float* base = scratch + ((unsigned long long)ci * v_heads + j) * kGdnPer;
+        const float *W = base, *U = base + 4096, *Qg = base + 8192, *Kd = base + 12288, *QK = base + 16384;
+        // D's rows rg and rg + 16.
+        float dacc[2] = {0.0f, 0.0f}, oacc[2] = {0.0f, 0.0f};
+#pragma unroll 4
+        for (unsigned i = 0; i < 128u; i += 4u) {
+            const float s0 = Ss[i][c], s1 = Ss[i + 1][c], s2 = Ss[i + 2][c], s3 = Ss[i + 3][c];
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                const unsigned r = rg + 16u * h;
+                const float4 w4 = *(const float4*)(W + r * 128u + i), q4 = *(const float4*)(Qg + r * 128u + i);
+                dacc[h] = fmaf(w4.x, s0, fmaf(w4.y, s1, fmaf(w4.z, s2, fmaf(w4.w, s3, dacc[h]))));
+                oacc[h] = fmaf(q4.x, s0, fmaf(q4.y, s1, fmaf(q4.z, s2, fmaf(q4.w, s3, oacc[h]))));
+            }
+        }
+#pragma unroll
+        for (unsigned h = 0; h < 2u; ++h) {
+            const unsigned r = rg + 16u * h;
+            Ds[r][c] = r < n ? U[r * 128u + cb + c] - dacc[h] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned h = 0; h < 2u; ++h) {
+            const unsigned r = rg + 16u * h;
+            float a = oacc[h];
+            for (unsigned q = 0; q <= r; ++q) a = fmaf(QK[r * kGdnC + q], Ds[q][c], a);
+            if (r < n) o[(unsigned long long)(row0 + k0 + r) * v_heads * 128u + j * 128u + cb + c] = a;
+        }
+        const float gl = base[16384 + kGdnC * kGdnC];
+        float ns[8];
+#pragma unroll
+        for (unsigned i = 0; i < 8u; ++i) ns[i] = 0.0f;
+        for (unsigned r = 0; r < n; ++r) {
+            const float dv = Ds[r][c];
+            const float4 ka = *(const float4*)(Kd + r * 128u + 8u * rg), kb = *(const float4*)(Kd + r * 128u + 8u * rg + 4u);
+            ns[0] = fmaf(ka.x, dv, ns[0]), ns[1] = fmaf(ka.y, dv, ns[1]), ns[2] = fmaf(ka.z, dv, ns[2]), ns[3] = fmaf(ka.w, dv, ns[3]);
+            ns[4] = fmaf(kb.x, dv, ns[4]), ns[5] = fmaf(kb.y, dv, ns[5]), ns[6] = fmaf(kb.z, dv, ns[6]), ns[7] = fmaf(kb.w, dv, ns[7]);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 8u; ++i) s[i] = fmaf(gl, s[i], ns[i]);
+        __syncthreads();
+#pragma unroll
+        for (unsigned i = 0; i < 8u; ++i) Ss[8u * rg + i][c] = s[i];
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) st[dst + (unsigned long long)(8u * rg + i) * 128u] = s[i];
+}
+
 // The Flash-Next stream ops (backend.hpp), each at its Vulkan kernel's op boundary and in its order, every value a function of its own row.
 
 // A block a (row, group) and slice of rows: the group's RMS norm against its own weights, each thread's squares in order, then block_sum's tree; every slice repeats the whole reduction, so a group's bits do not depend on its slices.
