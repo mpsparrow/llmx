@@ -3830,7 +3830,7 @@ __device__ inline void sparse_vec_grouped(const float* Q, float* O, const void* 
     }
 }
 #define LLMX_SPARSE_VEC_GROUPED(name, D, G) \
-    extern "C" __global__ void __launch_bounds__(kThreads) name(const float* Q, float* O, const void* kc, const void* vc, const int* table, const int* firsts, \
+    extern "C" __global__ void __launch_bounds__(kThreads, 2) name(const float* Q, float* O, const void* kc, const void* vc, const int* table, const int* firsts, \
                                                                 const int* ends, int n_head, int heads_kv, int bt, int k_half, int v_half, float scale, int nsplit, \
                                                                 int chunk, float* partials, const unsigned* ids, int stride, unsigned shift, int groups) { \
         sparse_vec_grouped<D, G>(Q, O, kc, vc, table, firsts, ends, n_head, heads_kv, bt, k_half, v_half, scale, nsplit, chunk, partials, ids, stride, shift, groups); \
