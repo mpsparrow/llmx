@@ -4826,6 +4826,107 @@ extern "C" __global__ void __launch_bounds__(64) llmx_gated_delta_rule_short_v4(
     gated_delta_rule_v4(o, u, alpha, bb, a, dt_bias, st, tab, C, k_heads, v_heads, k_dim, v_dim, slot, blocks, scale, eps, blockIdx.x);
 }
 
+// mi50-qwen4: the prompt build of the gated delta rule (views of more than 8 rows): a block a (view, V head, 16 V columns), 128
+// threads, 8 tokens staged a barrier; a lane holds K rows 16 p .. 16 p + 15 of its column (contiguous, where the Vulkan order
+// strides them by 8), so its q and k values come in 16-byte shared reads from rows padded to 4 words a run (no bank conflicts).
+// The rule's values in another order: a prompt's bits differ from llmx_gated_delta_rule's (decode keeps its own kernels).
+extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(float* o, const float* u, const float* alpha, const float* bb, const float* a,
+                                                                          const float* dt_bias, float* st, const unsigned* tab, unsigned C, unsigned k_heads,
+                                                                          unsigned v_heads, unsigned k_dim, unsigned v_dim, unsigned long long slot, unsigned blocks,
+                                                                          float scale, float eps) {
+    constexpr unsigned kTb = 8, kCols = 16, kRow = 160;   // tokens a stage, columns a block, a staged row's floats (8 runs of 16 + 4)
+    __shared__ __attribute__((aligned(16))) float kn[kTb][kRow];
+    __shared__ __attribute__((aligned(16))) float qn[kTb][kRow];
+    __shared__ float vs[kTb][kCols], betas[kTb], decays[kTb];
+    const unsigned wg = blockIdx.x, per_view = v_heads * 8u;
+    const unsigned v = wg / per_view, rest = wg - v * per_view, j = rest >> 3, blk = rest & 7u;
+    const unsigned lid = threadIdx.x, part = lid & 7u, c = blk * kCols + (lid >> 3);
+    const unsigned qk = k_heads * 128u, kh = j % k_heads;
+    const unsigned row0 = tab[1 + 5 * v], nq = tab[2 + 5 * v];
+    const bool fresh = tab[3 + 5 * v] == 0u;
+    const unsigned long long matrix = (unsigned long long)j * 128u * 128u + c;
+    const unsigned long long src = tab[4 + 5 * v] * slot + matrix, dst = tab[5 + 5 * v] * slot + matrix;
+    float s[16];
+#pragma unroll
+    for (unsigned ii = 0; ii < 16u; ++ii) s[ii] = fresh ? 0.0f : st[src + (unsigned long long)(part * 16u + ii) * 128u];
+    // Staging: 16 groups of 8 lanes, token g / 2, its q (even g) or k row, a lane 16 contiguous values.
+    const unsigned g = lid >> 3, tok = g >> 1;
+    const bool is_k = (g & 1u) != 0u;
+    for (unsigned t0 = 0; t0 < nq; t0 += kTb) {
+        const unsigned n = nq - t0 < kTb ? nq - t0 : kTb;
+        float x[16];
+        float gb = 0.0f, ga = 0.0f, vx = 0.0f;
+        if (tok < n) {
+            const float* in = u + (unsigned long long)(row0 + t0 + tok) * C + (is_k ? qk : 0u) + kh * 128u + part * 16u;
+#pragma unroll
+            for (unsigned ii = 0; ii < 16u; ii += 4u) {
+                const float4 f = *(const float4*)(in + ii);
+                x[ii] = f.x, x[ii + 1] = f.y, x[ii + 2] = f.z, x[ii + 3] = f.w;
+            }
+        }
+        if (lid < n) {
+            const unsigned long long r = row0 + t0 + lid;
+            gb = bb[r * v_heads + j];
+            ga = alpha[r * v_heads + j];
+        }
+        {
+            const unsigned t = lid >> 4, cc = blk * kCols + (lid & 15u);
+            if (t < n) vx = u[(unsigned long long)(row0 + t0 + t) * C + 2u * qk + j * 128u + cc];
+        }
+        if (tok < n) {
+            float ss = 0.0f;
+#pragma unroll
+            for (unsigned ii = 0; ii < 16u; ++ii) ss = fmaf(x[ii], x[ii], ss);
+            const float inv = 1.0f / sqrtf(lanes8(ss) + eps);
+            float* dstr = is_k ? &kn[tok][part * 20u] : &qn[tok][part * 20u];
+#pragma unroll
+            for (unsigned ii = 0; ii < 16u; ii += 4u) {
+                const float m = is_k ? inv : inv * scale;
+                *(float4*)(dstr + ii) = make_float4(x[ii] * m, x[ii + 1] * m, x[ii + 2] * m, x[ii + 3] * m);
+            }
+        }
+        if (lid < n) {
+            const float beta = 1.0f / (1.0f + expf(-gb));
+            const float xg = ga + dt_bias[j];
+            const float sp = xg > 20.0f ? xg : log1p_of(expf(xg));
+            const float decay = expf(a[j] * sp);
+            betas[lid] = beta;
+            decays[lid] = decay < 1.17549435e-38f ? 0.0f : decay;
+        }
+        if ((lid >> 4) < n) vs[lid >> 4][lid & 15u] = vx;
+        __syncthreads();
+        for (unsigned t = 0; t < n; ++t) {
+            const float decay = decays[t];
+            float kc[16], qc[16];
+#pragma unroll
+            for (unsigned ii = 0; ii < 16u; ii += 4u) {
+                const float4 kf = *(const float4*)&kn[t][part * 20u + ii], qf = *(const float4*)&qn[t][part * 20u + ii];
+                kc[ii] = kf.x, kc[ii + 1] = kf.y, kc[ii + 2] = kf.z, kc[ii + 3] = kf.w;
+                qc[ii] = qf.x, qc[ii + 1] = qf.y, qc[ii + 2] = qf.z, qc[ii + 3] = qf.w;
+            }
+            float mp = 0.0f;
+#pragma unroll
+            for (unsigned ii = 0; ii < 16u; ++ii) {
+                s[ii] = s[ii] * decay;
+                mp = fmaf(s[ii], kc[ii], mp);
+            }
+            const float m = lanes8(mp);
+            const float d = betas[t] * (vs[t][lid >> 3] + -m);
+            float op = 0.0f;
+#pragma unroll
+            for (unsigned ii = 0; ii < 16u; ++ii) {
+                s[ii] = fmaf(kc[ii], d, s[ii]);
+                op = fmaf(s[ii], qc[ii], op);
+            }
+            const float res = lanes8(op);
+            if (part == 0u) o[(unsigned long long)(row0 + t0 + t) * v_heads * 128u + j * 128u + c] = res;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned ii = 0; ii < 16u; ++ii) st[dst + (unsigned long long)(part * 16u + ii) * 128u] = s[ii];
+}
+
 // mi50-qwen4: the gated delta rule of a prompt in chunks of 32 tokens (flash-linear-attention's chunk form), K and V heads of 128.
 // With g the log decay, G its running sum within a chunk, gamma = exp(G), and S0 the state at the chunk's start, the rule's
 // d_r = beta_r (v_r - gamma_r S0^T k_r - sum_{s<r} exp(G_r - G_s) (k_r . k_s) d_s) is D = U - W S0 with T = (I + A)^-1,
@@ -6336,14 +6437,14 @@ extern "C" __global__ void llmx_kv_index_scores(const float* q, const float* aux
     if (lane == 0u) scores[(unsigned long long)r * stride + g] = score * scale;
 }
 
-// mi50-qwen4: llmx_kv_index_scores for up to 64 rows and 64 groups a block: each 32-lane team holds 8 groups' keys in registers
-// and the block stages the rows' queries 16 at a time in shared memory, so a key is read once for all the rows and a query
-// once for 64 groups. Every (row, group) score is the per-row kernel's (the lane's chains in slot order, the butterfly, the
-// heads in order), so the same bits, where each row's block read every key again (11 GB a 512-row prompt pass at 170k positions).
+// mi50-qwen4: llmx_kv_index_scores for up to 64 rows and 32 groups a block: each 32-lane team holds 4 groups' keys in registers
+// and the block stages the rows' queries 16 at a time in shared memory, so a key is read once for all the rows, and each query
+// value read from shared memory feeds the team's 4 groups. Every (row, group) score is the per-row kernel's (the lane's chain in
+// slot order, the butterfly, the heads in order), so the same bits, where each row's block read every key again.
 extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores16(const float* q, const float* aux, float* scores, const int* blocks, unsigned hist, unsigned stride, unsigned heads,
                                                   unsigned dim, unsigned compression, unsigned bt, unsigned long long block_floats, unsigned rows_floats, float scale,
                                                   unsigned skip, unsigned rows) {
-    constexpr unsigned GT = 8;   // groups a team
+    constexpr unsigned GT = 4;   // groups a team
     __shared__ float qs[16 * 512];
     const unsigned lane = threadIdx.x & 31u, team = threadIdx.x >> 5;
     const unsigned w = heads * dim;
@@ -6352,7 +6453,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores16(co
     float k[GT][8];
 #pragma unroll
     for (unsigned it = 0; it < GT; ++it) {
-        const unsigned g = blockIdx.x * 64u + team + 8u * it;
+        const unsigned g = blockIdx.x * (8u * GT) + team + 8u * it;
         if (g < most) {
             const unsigned t0 = (skip + g * compression + compression - 1u) / compression * compression;
             const float* key = aux + (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim;
@@ -6371,21 +6472,31 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores16(co
         for (unsigned rr = 0; rr < nr; ++rr) {
             const unsigned r = r0 + rr, visible = hist + r + 1u, seen = visible > skip ? (visible - skip) / compression : 0u;
             const float* qr = qs + rr * w;
+            float score[GT];
+#pragma unroll
+            for (unsigned it = 0; it < GT; ++it) score[it] = 0.0f;
+            for (unsigned h = 0; h < heads; ++h) {
+                float sp[GT];
+#pragma unroll
+                for (unsigned it = 0; it < GT; ++it) sp[it] = 0.0f;
+#pragma unroll
+                for (unsigned c = 0; c < 8u; ++c)
+                    if (lane + 32u * c < dim) {
+                        const float qv = qr[h * dim + lane + 32u * c];
+#pragma unroll
+                        for (unsigned it = 0; it < GT; ++it) sp[it] = fmaf(qv, k[it][c], sp[it]);
+                    }
+#pragma unroll
+                for (unsigned it = 0; it < GT; ++it) {
+                    float s = sp[it];
+                    for (int o = 16; o > 0; o >>= 1) s += shuffle_xor(s, o, 32);
+                    score[it] += s < 0.0f ? 0.0f : s;
+                }
+            }
 #pragma unroll
             for (unsigned it = 0; it < GT; ++it) {
-                const unsigned g = blockIdx.x * 64u + team + 8u * it;
-                if (g < seen) {
-                    float score = 0.0f;
-                    for (unsigned h = 0; h < heads; ++h) {
-                        float s = 0.0f;
-#pragma unroll
-                        for (unsigned c = 0; c < 8u; ++c)
-                            if (lane + 32u * c < dim) s = fmaf(qr[h * dim + lane + 32u * c], k[it][c], s);
-                        for (int o = 16; o > 0; o >>= 1) s += shuffle_xor(s, o, 32);
-                        score += s < 0.0f ? 0.0f : s;
-                    }
-                    if (lane == 0u) scores[(unsigned long long)r * stride + g] = score * scale;
-                }
+                const unsigned g = blockIdx.x * (8u * GT) + team + 8u * it;
+                if (lane == 0u && g < seen) scores[(unsigned long long)r * stride + g] = score[it] * scale;
             }
         }
     }
