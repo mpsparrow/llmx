@@ -5,6 +5,13 @@ iteration instead of a 5-minute build), and the record of what was measured. Eve
 perplexity (`perplexity --per-token`, 4 x 1024 tokens, within rounding of the official build's 5.598), greedy text identical with
 MTP drafting on and off, and tool calls through Open WebUI.
 
+## The fork and upstream
+
+`origin` (the fork's Forgejo remote) holds two branches: `main`, upstream llmx's main as it is, and `mi50-qwen4`,
+ours on top of it (merges of upstream main, never a rewrite). Forgejo's compare `main...mi50-qwen4` shows everything this fork
+changes; each change of substance is marked `mi50-qwen4` in a comment where it sits (one-line wiring, such as kernel lists and constants, is not). `sync-upstream.sh` moves `main` to upstream's
+and merges it into `mi50-qwen4`; build and run the gates before pushing the merge.
+
 ## Harnesses
 
 | File | What it does |
