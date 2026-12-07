@@ -4995,35 +4995,41 @@ extern "C" __global__ void __launch_bounds__(64) llmx_gated_delta_rule_short_v4(
 // threads, 8 tokens staged a barrier; a lane holds K rows 16 p .. 16 p + 15 of its column (contiguous, where the Vulkan order
 // strides them by 8), so its q and k values come in 16-byte shared reads from rows padded to 4 words a run (no bank conflicts).
 // The rule's values in another order: a prompt's bits differ from llmx_gated_delta_rule's (decode keeps its own kernels).
-extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(float* o, const float* u, const float* alpha, const float* bb, const float* a,
+__device__ inline float lanes16(float x) {
+    const float a = lanes8(x);
+    return a + group_xor<16>(a, 8);
+}
+template <unsigned L>
+__device__ inline void gated_delta_rule_p(float* o, const float* u, const float* alpha, const float* bb, const float* a,
                                                                           const float* dt_bias, float* st, const unsigned* tab, unsigned C, unsigned k_heads,
                                                                           unsigned v_heads, unsigned k_dim, unsigned v_dim, unsigned long long slot, unsigned blocks,
                                                                           float scale, float eps) {
-    constexpr unsigned kTb = 8, kCols = 16, kRow = 160;   // tokens a stage, columns a block, a staged row's floats (8 runs of 16 + 4)
+    // L lanes a column, E state rows a lane; tokens a stage, columns a block (128 threads), a staged row's floats (L runs of E + 4).
+    constexpr unsigned E = 128 / L, kTb = 8, kCols = 128 / L, kRow = 128 + 4 * L, NB = 128 / kCols;
     __shared__ __attribute__((aligned(16))) float kn[kTb][kRow];
     __shared__ __attribute__((aligned(16))) float qn[kTb][kRow];
     __shared__ float vs[kTb][kCols], betas[kTb], decays[kTb];
-    const unsigned wg = blockIdx.x, per_view = v_heads * 8u;
-    const unsigned v = wg / per_view, rest = wg - v * per_view, j = rest >> 3, blk = rest & 7u;
-    const unsigned lid = threadIdx.x, part = lid & 7u, c = blk * kCols + (lid >> 3);
+    const unsigned wg = blockIdx.x, per_view = v_heads * NB;
+    const unsigned v = wg / per_view, rest = wg - v * per_view, j = rest / NB, blk = rest % NB;
+    const unsigned lid = threadIdx.x, part = lid % L, c = blk * kCols + lid / L;
     const unsigned qk = k_heads * 128u, kh = j % k_heads;
     const unsigned row0 = tab[1 + 5 * v], nq = tab[2 + 5 * v];
     const bool fresh = tab[3 + 5 * v] == 0u;
     const unsigned long long matrix = (unsigned long long)j * 128u * 128u + c;
     const unsigned long long src = tab[4 + 5 * v] * slot + matrix, dst = tab[5 + 5 * v] * slot + matrix;
-    float s[16];
+    float s[E];
 #pragma unroll
-    for (unsigned ii = 0; ii < 16u; ++ii) s[ii] = fresh ? 0.0f : st[src + (unsigned long long)(part * 16u + ii) * 128u];
+    for (unsigned ii = 0; ii < E; ++ii) s[ii] = fresh ? 0.0f : st[src + (unsigned long long)(part * E + ii) * 128u];
     // Staging: 16 groups of 8 lanes, token g / 2, its q (even g) or k row, a lane 16 contiguous values. A stage's global reads are
     // issued before the stage before it is taken, and a token's q and k values are read from shared memory during the token before.
-    const unsigned g = lid >> 3, tok = g >> 1;
+    const unsigned g = lid >> 3, tok = g >> 1, sp8 = lid & 7u;   // staging: 8 lanes a (token, q or k) row, 16 values a lane
     const bool is_k = (g & 1u) != 0u;
     float x[16];
     float gb = 0.0f, ga = 0.0f, vx = 0.0f;
     const auto load = [&](unsigned t0) {
         const unsigned n = nq - t0 < kTb ? nq - t0 : kTb;
         if (tok < n) {
-            const float* in = u + (unsigned long long)(row0 + t0 + tok) * C + (is_k ? qk : 0u) + kh * 128u + part * 16u;
+            const float* in = u + (unsigned long long)(row0 + t0 + tok) * C + (is_k ? qk : 0u) + kh * 128u + sp8 * 16u;
 #pragma unroll
             for (unsigned ii = 0; ii < 16u; ii += 4u) {
                 const float4 f = *(const float4*)(in + ii);
@@ -5035,7 +5041,7 @@ extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(floa
             gb = bb[r * v_heads + j];
             ga = alpha[r * v_heads + j];
         }
-        const unsigned t = lid >> 4, cc = blk * kCols + (lid & 15u);
+        const unsigned t = lid / kCols, cc = blk * kCols + lid % kCols;
         if (t < n) vx = u[(unsigned long long)(row0 + t0 + t) * C + 2u * qk + j * 128u + cc];
     };
     if (nq) load(0);
@@ -5046,11 +5052,12 @@ extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(floa
 #pragma unroll
             for (unsigned ii = 0; ii < 16u; ++ii) ss = fmaf(x[ii], x[ii], ss);
             const float inv = 1.0f / sqrtf(lanes8(ss) + eps);
-            float* dstr = is_k ? &kn[tok][part * 20u] : &qn[tok][part * 20u];
+            float* dstr = is_k ? kn[tok] : qn[tok];
 #pragma unroll
             for (unsigned ii = 0; ii < 16u; ii += 4u) {
                 const float m = is_k ? inv : inv * scale;
-                *(float4*)(dstr + ii) = make_float4(x[ii] * m, x[ii + 1] * m, x[ii + 2] * m, x[ii + 3] * m);
+                const unsigned i0 = sp8 * 16u + ii;
+                *(float4*)(dstr + i0 + i0 / E * 4u) = make_float4(x[ii] * m, x[ii + 1] * m, x[ii + 2] * m, x[ii + 3] * m);
             }
         }
         if (lid < n) {
@@ -5061,50 +5068,58 @@ extern "C" __global__ void __launch_bounds__(128) llmx_gated_delta_rule_p16(floa
             betas[lid] = beta;
             decays[lid] = decay < 1.17549435e-38f ? 0.0f : decay;
         }
-        if ((lid >> 4) < n) vs[lid >> 4][lid & 15u] = vx;
+        if (lid / kCols < n) vs[lid / kCols][lid % kCols] = vx;
         __syncthreads();
         if (t0 + kTb < nq) load(t0 + kTb);
-        float kc[16], qc[16];
+        float kc[E], qc[E];
 #pragma unroll
-        for (unsigned ii = 0; ii < 16u; ii += 4u) {
-            const float4 kf = *(const float4*)&kn[0][part * 20u + ii], qf = *(const float4*)&qn[0][part * 20u + ii];
+        for (unsigned ii = 0; ii < E; ii += 4u) {
+            const float4 kf = *(const float4*)&kn[0][part * (E + 4u) + ii], qf = *(const float4*)&qn[0][part * (E + 4u) + ii];
             kc[ii] = kf.x, kc[ii + 1] = kf.y, kc[ii + 2] = kf.z, kc[ii + 3] = kf.w;
             qc[ii] = qf.x, qc[ii + 1] = qf.y, qc[ii + 2] = qf.z, qc[ii + 3] = qf.w;
         }
         for (unsigned t = 0; t < n; ++t) {
-            const float decay = decays[t], bt = betas[t], vt = vs[t][lid >> 3];
-            float kx[16], qx[16];
+            const float decay = decays[t], bt = betas[t], vt = vs[t][lid / L];
+            float kx[E], qx[E];
             const unsigned tn = t + 1u < n ? t + 1u : t;
 #pragma unroll
-            for (unsigned ii = 0; ii < 16u; ii += 4u) {
-                const float4 kf = *(const float4*)&kn[tn][part * 20u + ii], qf = *(const float4*)&qn[tn][part * 20u + ii];
+            for (unsigned ii = 0; ii < E; ii += 4u) {
+                const float4 kf = *(const float4*)&kn[tn][part * (E + 4u) + ii], qf = *(const float4*)&qn[tn][part * (E + 4u) + ii];
                 kx[ii] = kf.x, kx[ii + 1] = kf.y, kx[ii + 2] = kf.z, kx[ii + 3] = kf.w;
                 qx[ii] = qf.x, qx[ii + 1] = qf.y, qx[ii + 2] = qf.z, qx[ii + 3] = qf.w;
             }
             float mp = 0.0f;
 #pragma unroll
-            for (unsigned ii = 0; ii < 16u; ++ii) {
+            for (unsigned ii = 0; ii < E; ++ii) {
                 s[ii] = s[ii] * decay;
                 mp = fmaf(s[ii], kc[ii], mp);
             }
-            const float m = lanes8(mp);
+            const float m = L == 8 ? lanes8(mp) : lanes16(mp);
             const float d = bt * (vt + -m);
             float op = 0.0f;
 #pragma unroll
-            for (unsigned ii = 0; ii < 16u; ++ii) {
+            for (unsigned ii = 0; ii < E; ++ii) {
                 s[ii] = fmaf(kc[ii], d, s[ii]);
                 op = fmaf(s[ii], qc[ii], op);
             }
-            const float res = lanes8(op);
+            const float res = L == 8 ? lanes8(op) : lanes16(op);
             if (part == 0u) o[(unsigned long long)(row0 + t0 + t) * v_heads * 128u + j * 128u + c] = res;
 #pragma unroll
-            for (unsigned ii = 0; ii < 16u; ++ii) kc[ii] = kx[ii], qc[ii] = qx[ii];
+            for (unsigned ii = 0; ii < E; ++ii) kc[ii] = kx[ii], qc[ii] = qx[ii];
         }
         __syncthreads();
     }
 #pragma unroll
-    for (unsigned ii = 0; ii < 16u; ++ii) st[dst + (unsigned long long)(part * 16u + ii) * 128u] = s[ii];
+    for (unsigned ii = 0; ii < E; ++ii) st[dst + (unsigned long long)(part * E + ii) * 128u] = s[ii];
 }
+#define LLMX_DELTA_RULE_P(name, L)                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(128) name(float* o, const float* u, const float* alpha, const float* bb, const float* a, const float* dt_bias, float* st, \
+                                                           const unsigned* tab, unsigned C, unsigned k_heads, unsigned v_heads, unsigned k_dim, unsigned v_dim,        \
+                                                           unsigned long long slot, unsigned blocks, float scale, float eps) {                                        \
+        gated_delta_rule_p<L>(o, u, alpha, bb, a, dt_bias, st, tab, C, k_heads, v_heads, k_dim, v_dim, slot, blocks, scale, eps);                                     \
+    }
+LLMX_DELTA_RULE_P(llmx_gated_delta_rule_p16, 8)
+LLMX_DELTA_RULE_P(llmx_gated_delta_rule_p16w, 16)
 
 // mi50-qwen4: the gated delta rule of a prompt in chunks of 32 tokens (flash-linear-attention's chunk form), K and V heads of 128.
 // With g the log decay, G its running sum within a chunk, gamma = exp(G), and S0 the state at the chunk's start, the rule's
