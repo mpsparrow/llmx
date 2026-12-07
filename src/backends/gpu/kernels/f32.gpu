@@ -6696,6 +6696,70 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores16(co
     }
 }
 
+#if GPU_WAVE == 64
+// mi50-qwen4: a prompt call's indexer scores (dim 128, at most 4 heads), up to 64 rows and 64 groups a block: 8 lanes a group, a lane
+// 16 contiguous key dimensions of 2 groups in registers, the queries staged 16 rows at a time; a head's dot is a lane's 16-term chain
+// and 3 in-row exchanges (where the per-row kernel takes 4 terms and 5 exchanges a lane). Prompt bits differ from the per-row kernel's.
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_p(const float* q, const float* aux, float* scores, const int* blocks, unsigned hist, unsigned stride,
+                                                                            unsigned heads, unsigned dim, unsigned compression, unsigned bt, unsigned long long block_floats,
+                                                                            unsigned rows_floats, float scale, unsigned skip, unsigned rows) {
+    __shared__ __attribute__((aligned(16))) float qs[16 * 512];
+    const unsigned p = threadIdx.x & 7u, sub = (threadIdx.x >> 3) & 3u, team = threadIdx.x >> 5;
+    const unsigned w = heads * 128u;
+    const unsigned last = hist + rows;
+    const unsigned most = last > skip ? (last - skip) / compression : 0u;
+    float k[2][16];
+    unsigned gs[2];
+#pragma unroll
+    for (unsigned it = 0; it < 2u; ++it) {
+        const unsigned g = blockIdx.x * 64u + team * 8u + it * 4u + sub;
+        gs[it] = g;
+        if (g < most) {
+            const unsigned t0 = (skip + g * compression + compression - 1u) / compression * compression;
+            const float* key = aux + (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * 128u + p * 16u;
+#pragma unroll
+            for (unsigned c = 0; c < 16u; c += 4u) {
+                const float4 f = *(const float4*)(key + c);
+                k[it][c] = f.x, k[it][c + 1] = f.y, k[it][c + 2] = f.z, k[it][c + 3] = f.w;
+            }
+        } else {
+#pragma unroll
+            for (unsigned c = 0; c < 16u; ++c) k[it][c] = 0.0f;
+        }
+    }
+    for (unsigned r0 = 0; r0 < rows; r0 += 16u) {
+        const unsigned nr = rows - r0 < 16u ? rows - r0 : 16u;
+        if (r0) __syncthreads();
+        for (unsigned i = threadIdx.x * 4u; i < nr * w; i += kThreads * 4u) *(float4*)&qs[i] = *(const float4*)&q[(unsigned long long)r0 * w + i];
+        __syncthreads();
+        for (unsigned rr = 0; rr < nr; ++rr) {
+            const unsigned r = r0 + rr, visible = hist + r + 1u, seen = visible > skip ? (visible - skip) / compression : 0u;
+            const float* qr = qs + rr * w + p * 16u;
+            float score[2] = {0.0f, 0.0f};
+            for (unsigned h = 0; h < heads; ++h) {
+                float qv[16];
+#pragma unroll
+                for (unsigned c = 0; c < 16u; c += 4u) {
+                    const float4 f = *(const float4*)(qr + h * 128u + c);
+                    qv[c] = f.x, qv[c + 1] = f.y, qv[c + 2] = f.z, qv[c + 3] = f.w;
+                }
+#pragma unroll
+                for (unsigned it = 0; it < 2u; ++it) {
+                    float sp = 0.0f;
+#pragma unroll
+                    for (unsigned c = 0; c < 16u; ++c) sp = fmaf(qv[c], k[it][c], sp);
+                    sp = lanes8(sp);
+                    score[it] += sp < 0.0f ? 0.0f : sp;
+                }
+            }
+#pragma unroll
+            for (unsigned it = 0; it < 2u; ++it)
+                if (p == 0u && gs[it] < seen) scores[(unsigned long long)r * stride + gs[it]] = score[it] * scale;
+        }
+    }
+}
+#endif
+
 // The inclusive prefix sums of each thread's two counts over the block, Hillis and Steele's steps.
 __device__ void scan2(unsigned& a, unsigned& b, unsigned* sa, unsigned* sb) {
     sa[threadIdx.x] = a;
