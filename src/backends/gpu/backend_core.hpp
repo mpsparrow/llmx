@@ -4178,6 +4178,30 @@ public:
         const float* q = f32(Q);
         float* o = f32(out);
         const unsigned* idp = (const unsigned*)f32(ids);
+        // mi50-qwen4 debug (LLMX_SEL_STATS): how far consecutive prompt rows' selections coincide, the union of tiles of 8, 16 and 32
+        // rows' selected positions over one row's, for rows that select (not every position they see); stderr, a line a call.
+        if (sel_stats_ && rows >= 32 && groups == 1) {
+            std::vector<uint32_t> h(rows * id_stride);
+            read(*ids.buffer, ids.offset * sizeof(float), h.data(), h.size() * sizeof(uint32_t));
+            double sum[3] = {0, 0, 0};
+            size_t n[3] = {0, 0, 0}, sel = 0;
+            const size_t tiles_of[3] = {8, 16, 32};
+            for (int k = 0; k < 3; ++k)
+                for (size_t r0 = 0; r0 + tiles_of[k] <= rows; r0 += tiles_of[k]) {
+                    if ((size_t)ends[r0] <= id_stride) continue;
+                    std::vector<uint32_t> u;
+                    size_t one = 0;
+                    for (size_t r = r0; r < r0 + tiles_of[k]; ++r)
+                        for (size_t i = 0; i < id_stride; ++i)
+                            if (h[r * id_stride + i] != 0xffffffffu) u.push_back(h[r * id_stride + i]), one += r == r0;
+                    std::sort(u.begin(), u.end());
+                    const size_t uniq = (size_t)(std::unique(u.begin(), u.end()) - u.begin());
+                    sum[k] += one ? (double)uniq / (double)one : 0.0, ++n[k];
+                    sel = one;
+                }
+            std::fprintf(stderr, "sel_stats layer %zu rows %zu end %d selected %zu union/one: 8 %.2f 16 %.2f 32 %.2f\n", layer, rows, ends[rows - 1], sel,
+                         n[0] ? sum[0] / n[0] : 0.0, n[1] ? sum[1] / n[1] : 0.0, n[2] ? sum[2] / n[2] : 0.0);
+        }
         const void* kc = as_gpu<Api>(*s.k_buffer(layer)).data();
         const void* vc = as_gpu<Api>(*s.v_buffer(layer)).data();
         // Firsts, ends and the tile views before the table, so their places stay as it grows a block (runs).
@@ -4293,15 +4317,15 @@ public:
                 const Args args(out + c.row0[vi] * stride, u32(v.length), ostride, skip);
                 launch(kKvIndexAll, u32(taken), 1, args);
             }
-            for (size_t row = taken; row < v.nq; row += kSelectRows) {
-                const size_t rows = std::min<size_t>(kSelectRows, v.nq - row);
+            for (size_t row = taken; row < v.nq; row += select_rows_) {
+                const size_t rows = std::min<size_t>(select_rows_, v.nq - row);
                 const float* qr = q + (c.row0[vi] + row) * width;
                 unsigned* o = out + (c.row0[vi] + row) * stride;
                 unsigned hist = u32(v.length + row);
                 if (count) {
                     const Args sargs(qr, aux, sc, blocks, hist, groups, heads, dim, compression, bt, block_floats, rows_floats, scale, skip);
                     // mi50-qwen4: the call's rows in one block row, each key read once for all of them (kernels/f32.gpu, llmx_kv_index_scores16).
-                    if (rows > 1 && heads * dim <= 512 && kernels_[kKvIndexScores16] && scores16_on_) {
+                    if (rows > 1 && heads * dim <= 512 && kernels_[kKvIndexScores16] && scores16_on_) {   // up to 64 rows (kernels/f32.gpu)
                         unsigned nr = u32(rows);
                         const Args s16(qr, aux, sc, blocks, hist, groups, heads, dim, compression, bt, block_floats, rows_floats, scale, skip, nr);
                         launch(kKvIndexScores16, u32((count + 7) / 8), 1, s16);
@@ -5127,7 +5151,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         const Args args(aux, w, cs, sn, blocks, gpos, of, first, base, dim, half, compression, bt, block_floats, rows_floats, eps, streams, skip);
         launch(kKvIndexPool, u32(count - done), 1, args);
     }
-    static constexpr size_t kSelectRows = 16, kSelectSlice = 1024, kSelectRowWords = 5122;   // a selection's rows at most and the wide form's slice and state a row (kernels/f32.gpu)
+    static constexpr size_t kSelectRows = 64, kSelectSlice = 1024, kSelectRowWords = 5122;   // a selection's rows at most and the wide form's slice and state a row (kernels/f32.gpu)
 
     // Each scratch buffer's bytes for a call, the one formula its grow site and scratch_bytes share (docs/src/backends-gpu.md, Scratch).
     static size_t attention_parts_bytes(size_t rows, size_t heads, size_t parts, size_t dim) {
@@ -7282,6 +7306,9 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     size_t rows_per_block_ = kThreads / dev_.caps.subgroup_size;   // the row kernel's output rows a block, a wave each
     const bool q6_head_ = !std::getenv("LLMX_NO_Q6HEAD");   // mi50-qwen4: Q6_K 2048-wide 8-bit rows on llmx_q6_k_head (rows_launch)
     const bool scores16_on_ = !std::getenv("LLMX_NO_SCORES16");   // mi50-qwen4: the indexer's scores of a call's rows in one block row
+    // mi50-qwen4: the indexer's rows a call (select_kv), 16 upstream; the state holds kSelectRows (64), and the scores kernel without scores16 takes any.
+    const size_t select_rows_ = [] { const char* e = std::getenv("LLMX_SELECT_ROWS"); const size_t n = e ? std::strtoul(e, nullptr, 10) : 64; return n < 1 ? size_t(1) : std::min(n, kSelectRows); }();
+    const bool sel_stats_ = std::getenv("LLMX_SEL_STATS") != nullptr;   // mi50-qwen4 debug: prompt rows' selection overlap (sparse_attention)
     const bool qsa_prep_on_ = !std::getenv("LLMX_NO_QSA_PREP");   // mi50-qwen4: a QSA layer's norm-ropes and KV write as one launch (qsa_prep)
     const bool gated_merge_on_ = !std::getenv("LLMX_NO_GATED_MERGE");   // mi50-qwen4: the output gate in the sparse merge (sparse_attention_gated)
     const bool fused_step_on_ = !std::getenv("LLMX_NO_FUSED_STEP");   // mi50-qwen4: the fused step's gate/up and down as one launch (moe_step)
