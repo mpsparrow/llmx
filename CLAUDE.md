@@ -1,0 +1,134 @@
+# CLAUDE.md: the mi50-qwen4 fork
+
+Read `AGENTS.md` (upstream's guide to llmx itself) too. This file is the fork's own knowledge: running **Qwen4-35B-A3B** as
+fast as possible on **one AMD MI50 32 GB (gfx906)**, everything measured so far, and how to keep working on it. Details and
+the full record of experiments: `tools/mi50/README.md`.
+
+## Where things are
+
+- **Repo**: `the fork's Forgejo remote`, a Forgejo fork of a mirror of `github.com/mxxm-t/llmx`. Branches:
+  `main` = upstream untouched, `mi50-qwen4` = ours (merges of upstream, never rebased). Local remotes: `origin` = Forgejo,
+  `upstream` = GitHub (push disabled). `tools/mi50/sync-upstream.sh` updates `main` and merges it into `mi50-qwen4`; then build
+  and run the gates before pushing. The user pushes (no credentials on the workstation).
+- **Production**: the user's home-lab repo (`~/Repos/home-lab-config`, VM clone `/home/user/home-lab-config`), `docker/llmx`:
+  `build-image.sh` compiles this branch (`/home/user/llmx/src`, `build-release`) with ROCm 7.2.1's compiler over the official
+  `ghcr.io/mxxm-t/llmx:nightly-rocm10` runtime image as `llmx-mi50:local`; `docker compose up -d` serves `:11435` for Open WebUI
+  with `--dtype int8 --lookup-storage file --drafter embedded --draft-max 3`, `LLMX_DRAFT_VOCAB=65536`, host and disk prefix
+  caches. Its README holds the benchmark tables. The llama.cpp port in `docker/llama-cpp` is the backup.
+- **Test VM**: `<test-vm>` (user `user`; ask the user for the password), Ubuntu, 46 GB RAM, 10 CPUs, the MI50 passed through.
+  Working dir `/home/user/llmx`: `src/` is an rsync copy of this repo (not a git checkout; `tools/mi50/vm/sync.sh` from the
+  workstation with `SSHPASS` set), build dirs `src/build72` (current), `src/buildprod` (the 2026-12-06 production binary),
+  `src/buildb` (a baseline); `hc/` harness builds; `prof/` traces. Models: `/home/user/models/llmx` (prepared files: shard 1 with
+  the hc matrices split, shard 2 the engram table), `/home/user/models/gguf` (Unsloth originals). Benchmark clients in
+  `/home/user/bench` (`llmxbench.py`, `longctx2.py`).
+- **Scripts** (`tools/mi50/vm/`, copies of the VM's): `build.sh <dir>`, `run.sh <dir> args` (`LLMX_ENV`, `LLMX_ENV2`), `tg.sh`,
+  `ppl.sh`, `spec.sh` (`DM`), `gen.sh`, `serve.sh`, `validate.sh`, `prof.sh` (`P`, `KV`), `profgen.sh`, `profserve.sh`, `hc.sh`,
+  `full.sh`. Trace analysis: `tools/mi50/{kstat,segs,gaps,kdiff,bursts}.py`, `attn.sh`.
+
+## Hardware facts
+
+- MI50: 60 CUs, wave64, HBM2 at 1000 MHz (~1 TB/s peak, ~730-870 GB/s reachable reads), 4 MB L2, LDS 64 KB a CU. Shader clock
+  1800 MHz under decode (dips to 1556), **power-capped at 178 W** (the board's maximum cap; cannot be raised). Forcing the
+  `high` performance level changes nothing. Short harness kernels run at idle clocks (~0.9 GHz): harness times of latency-bound
+  kernels understate their in-model speed.
+- `s_memrealtime` ticks at **25 MHz** here (40 ns), not 100.
+- Unaligned dword / dwordx2 global loads work on gfx906 (ROCm's unaligned mode): a 2-byte aligned block format needs no 16-bit loads.
+- A wave's loads return in issue order; `__syncthreads` waits for all of them (`lds_sync` waits for LDS only).
+- HIP's second launch bound is **minimum waves per SIMD**, not blocks per CU (`(64, 8)` forced 32 registers and a 7x slowdown).
+- 256 registers = one wave a SIMD; bounding a kernel below its real need spills to scratch (worse).
+- A pointer to a register variable, or a non-inlined device function, puts state in scratch: check `ScratchSize` / `private_segment_fixed_size`.
+- A grid-barrier kernel launched with more blocks than are resident hangs the GPU: run harnesses under `timeout`.
+- Kernel code (8-44 KB straight-line) is pushed out of L2 by a call's weights between calls; reading it into L2 at the kernel's
+  start (`GPU_CODE_PREFETCH_TO`) saves 0.2-1 us a call. Straight-line code per se is cheap (29 KB costs ~2 us over a loop).
+- One wave reading one 4352-byte row reaches only ~200 GB/s (row starts meet the same channels); two waves a row ~730.
+
+## The model (Qwen4-35B-A3B, `qwen4exp`, Unsloth UD-Q4_K_XL)
+
+40 layers: 30 GDN (gated delta rule: 32 V heads, 128x128 F32 state a head = 2 MB a layer, conv of 4 taps) and 10 attention
+(QSA sparse attention, 16 heads over 2 KV heads, head dim 256). Hyper-connections: 4 streams x 2048, low rank 256 (an hc entry
+before attention and before the FFN of every layer, 78 a token). MoE: 256 experts, top-8, ff 512, a shared expert; routed
+gate/up Q4_K or Q5_K, down Q6_K or Q5_K; F32 router. Dense projections Q8_0. Output head Q6_K, 248320 rows x 2048 (417 MB).
+An MTP block (blk.40) drafts. A PLE / engram n-gram lookup table (Q8_0, **20.7 GB**, in host memory via `--lookup-storage
+file`): the host hashes each token's history to fetch rows, so **every token needs a host round trip** (~180 us); passes can
+never be fed on the device (`Model::feeds()` refuses lookup layers). `prepare-model.sh` (home-lab) splits the merged
+`hc_*_down_inject` into Q8_0 down + F32 inject (+16% decode) and repacks the engram table as shard 2.
+
+## Gates (every engine change)
+
+1. **Decode-path perplexity**: `ppl.sh <dir>` (4 x 1024 tokens, `--per-token`): 5.598 official, 5.605-5.609 ours. Any change of
+   summation order moves it ~0.01-0.02 (top-8 routing is discrete: a last-bit change of a near-tie score picks another expert),
+   so the band is **5.61 +- 0.02**; check a suspicious shift row by row (printf the old and new value in a debug build).
+2. **Drafting identity**: `DM=3 spec.sh` and `DM=5` (greedy text identical with the drafter off and on). This holds only if a
+   row's arithmetic is the same at every row count: llmx's row builds give a 1-row and an N-row launch the same bits per row,
+   and every fork kernel keeps that (the head per 4 columns, the router to 16 rows, the hc entry 1 or 4 rows with shared order).
+3. **Speed**: `tg.sh` (pp512 / tg128), `gen.sh` (deterministic drafted greedy, same acceptance across a build's variants; not
+   across builds whose numerics differ), `attn.sh` (attention grows with generated tokens to a ceiling at ~250: short benches
+   hide it), `full.sh` (served: prose / code / 12.7k prompt / 50k / 107k, three builds). Serving client numbers are noisy
+   (acceptance varies); the server's own `request:` log line is truth. Kernel times: rocprofv3 (`prof.sh`, `profgen.sh`,
+   `profserve.sh`), never `--profile`.
+4. **Tool calls** through Open WebUI (or `/v1/chat/completions` with `tools`, thinking off / high / xhigh).
+
+Harness rule: time the engine's own kernel from its built module (`build*/generated/rocm/int16dot.hipfb`, `f32.hipfb`) and
+compile candidates with the engine's flags (`-DLLMX_DOT16` for the dot module) or comparisons are meaningless.
+
+## Where the time goes (2026-12-07 build, plain decode 119 tok/s = ~8.4 ms a token)
+
+hc entry 1.38 ms (78 x 17.7 us), dense Q8_0 1.9 (input projections at the read ceiling ~830 GB/s; 4096-wide output rows 12.9 us
+in isolation, at their ceiling), MoE step 2.2 (gate/up ~29-32 us, down 20-30 us a layer: ~260-370 GB/s, each one block-round
+dependency chain), head 0.6, router 0.55, GDN step 0.46 (15.5 us a layer, 32 blocks), attention 0.2-0.57 (grows with the reply),
+host gap 0.18. A drafted cycle (draft 3): verify pass ~17 ms (hc4 3.6, Q8_0 2.7, MoE 6.0 since 4 rows touch up to 32 experts,
+GDN 1.07, head 0.7), 3 draft steps ~0.9 ms each, rerun after a partial accept ~0.45 ms, ~112 saved-input copies ~0.38 ms. A
+4-row verify costs ~2x a plain pass, so drafts pay only above ~1.3 kept a cycle; the server prices passes and picks each
+cycle's depth (`spec::draft_depths`), so `--draft-max` is a cap (`llmx generate` uses a simpler rule and drafts at a loss on prose).
+
+## What the fork changed (each with its off switch)
+
+| Change | Gain |
+|---|---|
+| hc entry on 1024-wide K groups (upstream needed 1280) | the fused inject + mix runs for Qwen4: 100.3 -> 106.3 tok/s |
+| `llmx_hcx_entry` / `hcx_entry4` (`kernels/mi50_hcx.h`; `LLMX_NO_HCX`): coalesced loads via LDS, resident grid, one grid barrier, chunk-last mix | 24.6 -> 16 us at 1 row; ~113.7 tok/s |
+| draft head on the first `LLMX_DRAFT_VOCAB` rows (65536) | a draft step's head 781 -> 160 us |
+| `llmx_rtx_route` up to 16 rows (`LLMX_NO_RTX`) | router weights read once a window; identity at any `--draft-max` |
+| `llmx_q6_k_head1/2/4` (`kernels/mi50_q6head.h`; `LLMX_NO_Q6HEAD`): 3 x 8-byte loads a lane, twin in registers, 4 rows a wave | head ~1 ms -> 600 us, verify head 1437 -> 712 us; 114.4 -> 117.6 |
+| decode sparse attention on 64-id splits (calls of <= 16 rows) | 56 -> 27 us a layer at the ceiling (+11 us merge) |
+| hcx and MoE step kernels read their code into L2 first | 117.3 -> 119.2 |
+| `llmx_gated_delta_rule_short_v4` (GDN rerun, 4 columns a lane; `LLMX_NO_GDR4`) | 30 -> 22 us a layer; drafted code +5% |
+| a rerun's convs as one launch (`unordered` stretches; `LLMX_NO_RERUN_BATCH`) | rerun wall -26% |
+
+Served (draft 3): official / 2026-12-06 / 2026-12-07 = prose 97.1 / 103.3 / 114.2, code 117.8 / 125.7 / 142.2, after a 12.7k
+prompt 100.3 / 111.3 / 122.3, after 107k 93.1 / 97.1 / 107.2 tok/s; prompts ~1500 tok/s (512), ~1070 (12.7k), 811 (107k).
+
+## Tried and rejected (don't redo without a new idea)
+
+- **MoE gate/up rewrites** (LDS-staged lane_row, 16-lane teams, the `mi50_k45.h` group form): 24.8 us in the harness but no
+  in-model gain against llmx's 28.5; a load-only kernel needs ~20 us. **MoE down** on the head's lane layout: same 30 us (the
+  step is one resident block-round, a chain); with weight loads hoisted before the staging: 36 us (loads return in order).
+- **Q8_0 head**: slower (108.6 vs 115.7) at the same perplexity. **GSQ-RCO IQ3_XXS model**: +2% ppl, not faster, crashes llmx.
+- **Looped-Qwen4**, **Strata** (82.5 / 99.6 on gfx906): dropped.
+- **Q8_0 4096-wide rows** split over 2-4 waves: bit-exact, no faster (already 690 of a 730 GB/s ceiling).
+- **Sparse attention**: grouped loads 4 slots ahead (256 registers, slower), the `_g4` build for one row (worse), merge prefetch (no change).
+- **hcx**: non-temporal weight loads (no change). Measured with stamps: without any weight loads it still takes ~14 us; it is a
+  chain (loads, twin, dots, grid barrier, partials, low, up, mix), not bandwidth. A faster hcx needs a structural redesign.
+- **llmx_copy for device copies** instead of HIP's: drafted prose -5%.
+- **GDN rerun batched over layers**: no faster (256-register waves); **per-row checkpoints instead of a rerun**: extra state
+  writes cost about what the rerun costs. **Feeding the next pass on the device**: impossible (engram lookup on the host).
+- ROCm 10.1's compiler: decode -6% (build with ROCm 7.2.1, `Dockerfile.build`).
+
+## Ideas left (biggest first, all large)
+
+1. Fuse a layer's many kernels (~441 launches a token, each with a ramp and a chain) into fewer persistent kernels.
+2. A structurally different hc entry (it is 16% of a plain token, 21% of a verify).
+3. MoE as a different decomposition (expert-major across the step, overlapping the shared expert).
+4. Prefill was not worked on (+2% only).
+
+## Conventions
+
+- Mark fork code `mi50-qwen4` in a comment; harnesses and records live in `tools/mi50`; update its README with every result,
+  including failures. Kernel enum: entries before `kRows16x1` load from the f32 module, later ones from the int16/dot module;
+  add names to `kKernelNames` in the same order; optional kernels go in the not-found list.
+- Commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Keep the VM's `src/` in sync with `sync.sh`
+  before building; never let rsync delete comparison binaries (keep them under `src/build*` or `src/prev*`).
+- Production: free disk must exceed `LLMX_DISK_CACHE` (24g) + 16 GB or llmx restart-loops; delete test models first. Confirm
+  with the user before restarting production unless they said otherwise; after a rebuild, run `full.sh`, update the home-lab
+  README and redeploy with `build-image.sh` + `docker compose up -d`.
+- Background jobs on the VM: `nohup` with a cleanup trap; anchor `pkill -f` patterns (a loose one killed the ssh session).
