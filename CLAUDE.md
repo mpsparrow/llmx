@@ -79,7 +79,7 @@ never be fed on the device (`Model::feeds()` refuses lookup layers). `prepare-mo
 Harness rule: time the engine's own kernel from its built module (`build*/generated/rocm/int16dot.hipfb`, `f32.hipfb`) and
 compile candidates with the engine's flags (`-DLLMX_DOT16` for the dot module) or comparisons are meaningless.
 
-## Where the time goes (2026-12-07 build, plain decode 119 tok/s = ~8.4 ms a token)
+## Where the time goes (2026-12-07 morning build, plain decode 119 tok/s = ~8.4 ms a token)
 
 hc entry 1.38 ms (78 x 17.7 us), dense Q8_0 1.9 (input projections at the read ceiling ~830 GB/s; 4096-wide output rows 12.9 us
 in isolation, at their ceiling), MoE step 2.2 (gate/up ~29-32 us, down 20-30 us a layer: ~260-370 GB/s, each one block-round
@@ -114,8 +114,9 @@ cycle's depth (`spec::draft_depths`), so `--draft-max` is a cap (`llmx generate`
 | online-softmax rescale skipped below the running max (`attention_vec`, `sparse_vec_grouped`; same bits) | - |
 | production at `--ubatch 1536` (229k context, more than the old 224k) | 64k prompt +9% over 512 |
 
-Served (draft 3): official / 2026-12-06 / 2026-12-07 = prose 97.1 / 103.3 / 114.2, code 117.8 / 125.7 / 142.2, after a 12.7k
-prompt 100.3 / 111.3 / 122.3, after 107k 93.1 / 97.1 / 107.2 tok/s; prompts ~1500 tok/s (512), ~1070 (12.7k), 811 (107k).
+Served (draft 3), official / 12-07 morning (ubatch 512) / 12-07 overnight (ubatch 1536, production since): prose 102.3 / 108.2 /
+118.5, code 123.4 / 134.0 / 144.5, prompts 12.7k 1061 / 1053 / 1383, 50k 928 / 925 / 1299, 107k 807 / 802 / 1233, 171k 705 / 700 /
+1169 tok/s (first token 242 / 244 / 146 s); decode like for like ~+2% (the morning run sat in the slow HBM mode).
 
 ## Tried and rejected (don't redo without a new idea)
 

@@ -107,6 +107,30 @@ Results as measured, one line a change (switches in `backend_core.hpp`; "opt-in"
   v2 (`down_pre`, the down blocks' weights loaded before the wait, opt-in `LLMX_FUSED_PRE`) 108.0, slower.
 - **Online-softmax rescale skipped below the running maximum** (`attention_vec`, `sparse_vec_grouped`): exp(0) = 1, the same bits.
 - Decode perplexity build72 5.6131 vs 5.6052 production; drafting identity (DM 3 and 5) identical.
+- **Bimodal decode** (found while A/B-ing): tg128 ~111 or ~121 tok/s per process, stable within one; sampled clocks show the slow
+  runs holding HBM at 800 MHz (fclk 1080) where the fast ones run 1000 (fclk 1278); every kernel 4-15% slower. CPU pinning: no
+  effect. Single-run decode A/Bs before this were confounded (the fused step's "+7%" was mode luck). `ab.sh` interleaves and
+  reports per-mode medians: fused step off 121.5 / on 120.2 (made opt-in), `qsa_prep` +1.1%, gated merge +0.6%.
+- **Prompt GDN, 16 columns a block** (`llmx_gated_delta_rule_p16`, contiguous 16-value runs a lane, 16-byte LDS reads, 8 tokens a
+  stage): ~900 -> 790 us a layer, pp512 +2.5%. Loads a stage ahead and the next token's q/k read during the token: 818 (no gain);
+  16 lanes a column (`LLMX_GDR_L16`): 983 (worse). Not latency, not LDS; left at the 8-lane build.
+- **Sparse attention, prompt rows.** `_g4` with ids staged in LDS and the next slot's K/V loaded during the current one: 131
+  registers, 982 tok/s at 32k (one wave a SIMD) -> bounded to 2 waves (125 registers) 1139 (+3% over 1105); 3 waves spills (592).
+  `llmx_sparse_attention_vec256_g8w` (8 heads a block, a wave a slot, 4 dims a lane, wave-uniform softmax): 1145, with exp2
+  1185; heads' reductions side by side + row-broadcast DPP 1315 at 64k (from 1307). Two or three slots in flight by register
+  rotation: no gain (a copy of a load's destination waits for it); with fixed buffers and unrolled takes: spills at 128 registers
+  (1008 / 865 at 64k). Still ~200 GB/s effective on random 512-byte K/V rows: 25% of a long prompt.
+- **Prompt indexer scores, 8 lanes a group** (`llmx_kv_index_scores_p`): 16-term chains and 3 in-row exchanges a head where the
+  per-row kernel takes 4 terms and 5 exchanges a lane: 64k prompt 1206 -> 1307 tok/s; prompt ppl 8192 3.9519 vs 3.9456.
+- **F32 / BF16 prompt products on the F32 tile** (`llmx_bf16_wide_tile`; gfx906 has no BF16 tile, the exact staged rows run at
+  ~1 TFLOP/s): BF16 indexer projections 1690 -> 799 us a 1536-row call; +0.4% at 64k.
+- **ubatch** at 64k (build75): 512 1107, 1024 1178, 1536 1206 tok/s; selection at 128 rows a call: +0.6% at 128k but the state
+  and scores cost 16.7k tokens of context (229376 -> 212672): left at 64.
+- **Final (build76, deployed)**: decode ppl 5.60519 (= production's), drafting identity DM 3 / 5, prompt ppl 4096x2 4.7383 (4.7308),
+  8192 3.9547 (3.9442). Served against the morning's production binary (ubatch 512 vs 1536): 171k prompt 700 -> 1169 tok/s,
+  107k 802 -> 1233, 50k 925 -> 1299, 12.7k 1053 -> 1383; prose 108.2 -> 118.5, code 134.0 -> 144.5 (the morning binary ran in
+  the slow HBM mode: like for like decode ~+2%). Profile at 128k (ubatch 1536, 1239 tok/s): g8w 24.6%, Q8_0 tall tile 22.6%,
+  scores_p 8.1%, GDN 6.0%, routed K tiles ~12%, select_wide 4.2%.
 
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 
