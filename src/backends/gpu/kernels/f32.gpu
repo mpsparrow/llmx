@@ -6107,6 +6107,41 @@ extern "C" __global__ void llmx_kv_index_scores(const float* q, const float* aux
     if (lane == 0u) scores[(unsigned long long)r * stride + g] = score * scale;
 }
 
+// mi50-qwen4: llmx_kv_index_scores for up to 16 rows a block: each lane loads its group's key once for all the rows, which the block
+// stages in shared memory; every (row, group) score is the per-row kernel's (the lane's chains in slot order, the butterfly, the heads in
+// order), so the same bits, where each row's block read every key again (11 GB a 512-row prompt pass at 170k positions).
+extern "C" __global__ void llmx_kv_index_scores16(const float* q, const float* aux, float* scores, const int* blocks, unsigned hist, unsigned stride, unsigned heads,
+                                                  unsigned dim, unsigned compression, unsigned bt, unsigned long long block_floats, unsigned rows_floats, float scale,
+                                                  unsigned skip, unsigned rows) {
+    __shared__ float qs[16 * 512];
+    const unsigned lane = threadIdx.x & 31u, g = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const unsigned w = heads * dim;
+    for (unsigned i = threadIdx.x; i < rows * w; i += kThreads) qs[i] = q[i];
+    __syncthreads();
+    const unsigned last = hist + rows;   // the last row's visible positions, the most any row sees
+    if (last <= skip || g >= (last - skip) / compression) return;
+    const unsigned t0 = (skip + g * compression + compression - 1u) / compression * compression;
+    const float* key = aux + (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim;
+    float k[8];
+#pragma unroll
+    for (unsigned c = 0; c < 8u; ++c) k[c] = lane + 32u * c < dim ? key[lane + 32u * c] : 0.0f;
+    for (unsigned r = 0; r < rows; ++r) {
+        const unsigned visible = hist + r + 1u;
+        if (visible <= skip || g >= (visible - skip) / compression) continue;
+        const float* qr = qs + r * w;
+        float score = 0.0f;
+        for (unsigned h = 0; h < heads; ++h) {
+            float s = 0.0f;
+#pragma unroll
+            for (unsigned c = 0; c < 8u; ++c)
+                if (lane + 32u * c < dim) s = fmaf(qr[h * dim + lane + 32u * c], k[c], s);
+            for (int o = 16; o > 0; o >>= 1) s += shuffle_xor(s, o, 32);
+            score += s < 0.0f ? 0.0f : s;
+        }
+        if (lane == 0u) scores[(unsigned long long)r * stride + g] = score * scale;
+    }
+}
+
 // The inclusive prefix sums of each thread's two counts over the block, Hillis and Steele's steps.
 __device__ void scan2(unsigned& a, unsigned& b, unsigned* sa, unsigned* sb) {
     sa[threadIdx.x] = a;
