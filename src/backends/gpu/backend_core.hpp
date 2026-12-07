@@ -4339,7 +4339,7 @@ public:
                     if (rows > 1 && heads * dim <= 512 && kernels_[kKvIndexScores16] && scores16_on_) {   // up to 64 rows (kernels/f32.gpu)
                         unsigned nr = u32(rows);
                         const Args s16(qr, aux, sc, blocks, hist, groups, heads, dim, compression, bt, block_floats, rows_floats, scale, skip, nr);
-                        launch(kKvIndexScores16, u32((count + 7) / 8), 1, s16);
+                        launch(kKvIndexScores16, u32((count + 63) / 64), 1, s16);
                     } else
                         launch(kKvIndexScores, u32((count + 7) / 8), (unsigned)rows, sargs);
                 }
