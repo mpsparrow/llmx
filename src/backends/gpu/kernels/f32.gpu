@@ -3897,23 +3897,36 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_sparse_attention_
             float k4[4], v4[4];
             unpack(kw, k4);
             unpack(vw, v4);
+            // The 8 heads' dots and reductions side by side (independent chains), then each head's softmax step.
+            float p[G], sc[G];
+#pragma unroll
+            for (int g = 0; g < G; ++g) p[g] = fmaf(qv[g][3], k4[3], fmaf(qv[g][2], k4[2], fmaf(qv[g][1], k4[1], qv[g][0] * k4[0])));
+#pragma unroll
+            for (int g = 0; g < G; ++g) p[g] += __int_as_float(lane_xor_quad<1>(__float_as_int(p[g])));
+#pragma unroll
+            for (int g = 0; g < G; ++g) p[g] += __int_as_float(lane_xor_quad<2>(__float_as_int(p[g])));
+#pragma unroll
+            for (int g = 0; g < G; ++g) p[g] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(p[g]), 0x141, 0xF, 0xF, false));
+#pragma unroll
+            for (int g = 0; g < G; ++g) p[g] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(p[g]), 0x140, 0xF, 0xF, false));
+            // rows 1 and 3 take lane 15 of the row before, rows 2 and 3 lane 31: lane 63 holds the wave's sum.
+#pragma unroll
+            for (int g = 0; g < G; ++g) p[g] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(p[g]), 0x142, 0xA, 0xF, false));
+#pragma unroll
+            for (int g = 0; g < G; ++g) p[g] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(p[g]), 0x143, 0xC, 0xF, false));
+#pragma unroll
+            for (int g = 0; g < G; ++g) sc[g] = __int_as_float((int)lane_at(__float_as_uint(p[g]), 63)) * scale2;
 #pragma unroll
             for (int g = 0; g < G; ++g) {
-                float p = fmaf(qv[g][3], k4[3], fmaf(qv[g][2], k4[2], fmaf(qv[g][1], k4[1], qv[g][0] * k4[0])));
-                p += __int_as_float(lane_xor_quad<1>(__float_as_int(p)));
-                p += __int_as_float(lane_xor_quad<2>(__float_as_int(p)));
-                p += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(p), 0x141, 0xF, 0xF, false));
-                p += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(p), 0x140, 0xF, 0xF, false));
-                const float sc = ((__int_as_float((int)lane_at(__float_as_uint(p), 0)) + __int_as_float((int)lane_at(__float_as_uint(p), 16))) +
-                                  (__int_as_float((int)lane_at(__float_as_uint(p), 32)) + __int_as_float((int)lane_at(__float_as_uint(p), 48)))) * scale2;
-                if (sc > m[g]) {
-                    const float corr = __builtin_amdgcn_exp2f(m[g] - sc);
+                const float sc_ = sc[g];
+                if (sc_ > m[g]) {
+                    const float corr = __builtin_amdgcn_exp2f(m[g] - sc_);
                     l[g] = fmaf(l[g], corr, 1.0f);
 #pragma unroll
                     for (int e = 0; e < 4; ++e) acc[g][e] = fmaf(1.0f, v4[e], acc[g][e] * corr);
-                    m[g] = sc;
+                    m[g] = sc_;
                 } else {
-                    const float w = __builtin_amdgcn_exp2f(sc - m[g]);
+                    const float w = __builtin_amdgcn_exp2f(sc_ - m[g]);
                     l[g] += w;
 #pragma unroll
                     for (int e = 0; e < 4; ++e) acc[g][e] = fmaf(w, v4[e], acc[g][e]);
