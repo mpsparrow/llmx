@@ -6004,7 +6004,7 @@ static_assert(offsetof(MfDown, aq) == 184 && offsetof(MfDown, weights) == 208 &&
               "host packs MfDown by these offsets");
 
 template <typename KT, int CN, typename QT>
-__device__ inline void down(const MfDown& a) {
+__device__ inline void down(const MfDown& a, unsigned bx, unsigned by) {
     // KM and FFM are backend_core.hpp's kStepPicks and kStepFf, k entries of ff values staged in shared memory, QB bytes a value.
     constexpr unsigned KM = 10, FFM = 640, RB = 8, QB = sizeof(QT);
     constexpr bool Q8 = __is_same(KT, rq::Q8_0);
@@ -6017,7 +6017,7 @@ __device__ inline void down(const MfDown& a) {
     const unsigned nin = (unsigned)a.nin, k = a.k, nb = nin / 32, row_bytes = KT::values == 32 ? nb * KT::bytes : nin / KT::values * KT::bytes;
     const unsigned lane = threadIdx.x % 64, p = lane & 15, cl = threadIdx.x / 16;
     // The rows of h are the grid's fast dimension, so the blocks of one output slice run together and an expert picked by several rows is read from DRAM once (docs/DEVICE-TUNING.md).
-    const unsigned o0 = blockIdx.y * RB, xr = blockIdx.x;
+    const unsigned o0 = by * RB, xr = bx;   // mi50-qwen4: the block's indices passed in, so the fused step (fused_step) runs it at its own
     // Row xr's k entries, its shared act and its y: a block row a row of h.
     const unsigned long long first = a.rc.first + (unsigned long long)xr * k;
     const signed char* sq = a.sq + (unsigned long long)xr * a.snin * QB;
@@ -6119,6 +6119,109 @@ __device__ inline void down(const MfDown& a) {
         *y = c + shv[t];
     }
 }
+
+#if GPU_DOT4 && GPU_WAVE == 64
+// mi50-qwen4: down() for 512-wide Q5_K or Q6_K rows inside the fused step (fused_step, PRE): each 16-lane team issues every one of
+// its tasks' weight loads into registers (Q5Run / Q6Run, mi50_q6head.h) from the ids the route launch wrote, then the block waits
+// for the gate/up blocks, stages the act twins and sums from registers (q5_team_dot / q6_team_dot), so the weights arrive while
+// gate/up runs. A Q8_0 shared expert's rows take down()'s path after the wait. The combine is down()'s.
+template <typename KT>
+__device__ inline void down_pre(const MfDown& a, unsigned bx, unsigned by, const unsigned* cnt, unsigned ups) {
+    constexpr bool Q6 = __is_same(KT, rq::Q6_K);
+    using Run = typename std::conditional<Q6, Q6Run, Q5Run>::type;
+    constexpr unsigned KM = 10, FFM = 640, RB = 8, NIN = 512, NB = NIN / 32, ROW = 2 * KT::bytes, TM = (RB * (KM + 1) + 15) / 16;
+    __shared__ int4 lq[KM * FFM / 16];
+    __shared__ float ld[KM * FFM / 32];
+    __shared__ float part[RB * KM];
+    __shared__ float shv[RB];
+    __shared__ unsigned sid[KM];
+    __shared__ float swt[KM];
+    const unsigned k = a.k, lane = threadIdx.x % 64, p = lane & 15, cl = threadIdx.x / 16;
+    const unsigned o0 = by * RB, xr = bx;
+    const unsigned long long first = a.rc.first + (unsigned long long)xr * k;
+    const signed char* sq = a.sq + (unsigned long long)xr * a.snin;
+    const float* sdx = a.sdx + (unsigned long long)xr * (a.snin / 32);
+    const float y0 = threadIdx.x < RB ? a.y0[xr * a.y0s + o0 + threadIdx.x] : 0.0f;
+    const unsigned tasks = RB * (k + (a.typed ? 1u : 0u));
+    Run w[TM];
+#pragma unroll
+    for (unsigned i = 0; i < TM; ++i) {
+        const unsigned task = cl + 16 * i, j = task / RB, rr = task % RB;
+        const unsigned id = task < tasks && j < k ? a.rc.ids[first + j] : 0u;
+        const unsigned char* r = task >= tasks ? a.rc.c.w[0]
+                                 : j < k       ? a.rc.c.w[0] + (id < a.rc.n_expert ? id : 0u) * a.rc.stride[0] + (unsigned long long)(o0 + rr) * ROW
+                                               : row_of(a.sc, o0 + rr, ROW).w;
+        if constexpr (Q6) w[i] = q6_run<0>(r + KT::bytes * (p >> 3), (p >> 2) & 1u, p & 3u);
+        else w[i] = q5_run(r + KT::bytes * (p >> 3), p);
+    }
+    if (threadIdx.x == 0)
+        while (__hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < ups) __builtin_amdgcn_s_sleep(2);
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    {
+        const int4* gq = (const int4*)(a.aq + first * NIN);
+        const float* gd = a.ad + first * NB;
+        if (threadIdx.x < k) sid[threadIdx.x] = a.rc.ids[first + threadIdx.x], swt[threadIdx.x] = a.weights[first + threadIdx.x];
+        for (unsigned i = threadIdx.x; i < k * NIN / 16; i += 256) lq[i] = gq[i];
+        for (unsigned i = threadIdx.x; i < k * NB; i += 256) ld[i] = gd[i];
+        if (a.typed) {
+            for (unsigned i = threadIdx.x; i < NIN / 16; i += 256) lq[k * NIN / 16 + i] = ((const int4*)sq)[i];
+            for (unsigned i = threadIdx.x; i < NB; i += 256) ld[k * NB + i] = sdx[i];
+        }
+    }
+    __syncthreads();
+    // Every task's code in line (no break or continue), so w stays in registers rather than an indexed array in scratch.
+#pragma unroll
+    for (unsigned i = 0; i < TM; ++i) {
+        const unsigned task = cl + 16 * i, j = task / RB, rr = task % RB;
+        if (task < tasks && (j >= k || sid[j] < a.rc.n_expert)) {
+            const signed char* xq = (const signed char*)(lq + j * (NIN / 16));
+            float sv;
+            if constexpr (Q6) sv = q6_team_dot(w[i], p, xq, ld + j * NB);
+            else sv = q5_team_dot(w[i], p, xq, ld + j * NB);
+            if (p == 0) {
+                if (j == k) shv[rr] = sv;
+                else part[rr * KM + j] = sv;
+            }
+        }
+    }
+    if (!a.typed) {
+        const unsigned sl = lane % 32, hw = threadIdx.x / 32, sb = (unsigned)(a.snin / 32);
+        if (sb <= 16) {
+            for (unsigned rr = hw; rr < RB; rr += 8) {
+                const Row r = row_of(a.sc, o0 + rr, sb * kQ8);
+                const float v = q8_half_row((const unsigned*)r.w, sq, sdx, sb, sl);
+                if (sl == 0) shv[rr] = v;
+            }
+        } else {
+            const unsigned hl = lane & 1, span = 32;
+            for (unsigned rr = threadIdx.x / 64; rr < RB; rr += 4) {
+                const Row r = row_of(a.sc, o0 + rr, sb * kQ8);
+                const unsigned* ws[1] = {(const unsigned*)r.w};
+                float acc[1] = {0.0f};
+                unsigned b = lane >> 1;
+                while (b + span < sb) half_steps<2, 1>(ws, sq, sdx, b, sb, hl, acc);
+                if (b < sb) half_steps<2, 1, true>(ws, sq, sdx, b, sb, hl, acc);
+                const float v = wave_sum(acc[0]);
+                if (lane == 0) shv[rr] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < RB) {
+        const unsigned t = threadIdx.x;
+        float s = 0.0f;
+        for (unsigned j = 0; j < k; ++j)
+            if (sid[j] != 0xffffffffu) {
+                const float product = swt[j] * part[t * KM + j];
+                s = j == 0 ? product : s + product;
+            }
+        float* y = a.y + xr * a.sc.nout[0] + o0 + t;
+        const float c = y0 + s;
+        *y = c + shv[t];
+    }
+}
+#endif
 
 // A one-block row's lanes as a thread holds them all: each lane's own load, whose shared words the compiler merges.
 template <typename L>
@@ -6229,7 +6332,7 @@ __device__ inline void down_rows1(const MfDown& a) {
 #define LLMX_STEP_DOWN_CN(name, KT, CN, QT)                                                               \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_down_##name(MfDown a) {              \
         const unsigned pf = LLMX_STEP_CODE(llmx_moe_step_down_##name##_stop);                             \
-        down<KT, CN, QT>(a);                                                                              \
+        down<KT, CN, QT>(a, blockIdx.x, blockIdx.y);                                                      \
         code_keep(pf);                                                                                    \
     }                                                                                                     \
     GPU_CODE_STOP(llmx_moe_step_down_##name##_stop)
@@ -6240,6 +6343,51 @@ __device__ inline void down_rows1(const MfDown& a) {
     LLMX_STEP_DOWN_CN(name, KT, 1, QT)            \
     LLMX_STEP_DOWN_CN(name##_c2, KT, 2, QT)       \
     LLMX_STEP_DOWN_CN(name##_c4, KT, 4, QT)
+// mi50-qwen4: the fused step's gate/up and down as one launch (backend_core.hpp moe_step, tools/mi50/OVERNIGHT.md section 2): the
+// gate/up blocks first in the grid, each as its own launch ran it, then counting itself done (a release, then up_done + 1) once
+// its act and twin are written; then the down blocks, each waiting for every gate/up block (an acquire) before its own down. The
+// GPU dispatches blocks in order, so every gate/up block is placed before any down block that waits, which no gate/up block does.
+// The last down block out zeroes the two counters. Every block runs its launch's code, so the same bits.
+struct MfFused {
+    MfGateUpS u;
+    MfDown d;
+    unsigned* cnt;   // [0] gate/up blocks done, [1] down blocks done; zero between launches
+    unsigned up_x, up_y, rows, pad;
+};
+static_assert(offsetof(MfFused, d) == 424 && offsetof(MfFused, cnt) == 824 && sizeof(MfFused) == 848, "host packs MfFused by these offsets");
+template <typename UKT, int UNS, int UR, int UCN, typename DKT, int DCN, bool PRE = false>
+__device__ inline void fused_step(const MfFused& f) {
+    const unsigned ups = f.up_x * f.up_y, b = blockIdx.x;
+    if (b < ups) {
+        const unsigned y = b % f.up_x, slice = b / f.up_x;
+        if (y < f.u.s.rows && !f.u.s.typed) shared_gate_up<UNS, UR>(f.u.s, slice, y);
+        else gate_up<UKT, UNS, UR, UCN, signed char>(f.u, slice, y);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+            atomicAdd(f.cnt, 1u);
+        }
+        return;
+    }
+    const unsigned d = b - ups, downs = gridDim.x - ups;
+#if GPU_DOT4 && GPU_WAVE == 64
+    if constexpr (PRE) {
+        down_pre<DKT>(f.d, d % f.rows, d / f.rows, f.cnt, ups);
+    } else
+#endif
+    {
+        if (threadIdx.x == 0)
+            while (__hip_atomic_load(f.cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < ups) __builtin_amdgcn_s_sleep(2);
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        down<DKT, DCN, signed char>(f.d, d % f.rows, d / f.rows);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(f.cnt + 1, 1u) == downs - 1) {
+        __hip_atomic_store(f.cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(f.cnt + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
 LLMX_STEP(q4_k, rq::Q4_K, signed char)
 LLMX_STEP(q5_k, rq::Q5_K, signed char)
 LLMX_STEP(q6_k, rq::Q6_K, signed char)
@@ -6247,6 +6395,19 @@ LLMX_STEP(q4_0, rq::Q4_0, signed char)
 LLMX_STEP(q4_1, rq::Q4_1, signed char)
 LLMX_STEP(q5_0, rq::Q5_0, signed char)
 LLMX_STEP(q5_1, rq::Q5_1, signed char)
+// mi50-qwen4: the fused steps: gate/up Q4_K or Q5_K at two chains (lean, then wide: _w), down Q5_K or Q6_K at one or two chains, in
+// the order backend_core.hpp's fused_step_kernel indexes them ((up type x 2 + wide) x 4 + down type x 2 + down chains - 1).
+#define LLMX_STEP_FUSED(name, UKT, DKT)                                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_fused_##name##_1(MfFused f) { fused_step<UKT, 2, 1, 2, DKT, 1>(f); }                       \
+    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_fused_##name##_2(MfFused f) { fused_step<UKT, 2, 1, 2, DKT, 2>(f); }                       \
+    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_fused_##name##_w1(MfFused f) { fused_step<UKT, kSteps, 2, 2, DKT, 1>(f); }                 \
+    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_fused_##name##_w2(MfFused f) { fused_step<UKT, kSteps, 2, 2, DKT, 2>(f); } \
+    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_fused_##name##_p(MfFused f) { fused_step<UKT, 2, 1, 2, DKT, 1, true>(f); }               \
+    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_fused_##name##_wp(MfFused f) { fused_step<UKT, kSteps, 2, 2, DKT, 1, true>(f); }
+LLMX_STEP_FUSED(q4_k_q5_k, rq::Q4_K, rq::Q5_K)
+LLMX_STEP_FUSED(q4_k_q6_k, rq::Q4_K, rq::Q6_K)
+LLMX_STEP_FUSED(q5_k_q5_k, rq::Q5_K, rq::Q5_K)
+LLMX_STEP_FUSED(q5_k_q6_k, rq::Q5_K, rq::Q6_K)
 // Q8_0, whose wave takes a row, keeps its half-block loops and one build (backend_core.hpp TwinKernels step_up and step_down).
 LLMX_STEP_UP_CN(q8_0, rq::Q8_0, 1, signed char)
 LLMX_STEP_DOWN_CN(q8_0, rq::Q8_0, 1, signed char)

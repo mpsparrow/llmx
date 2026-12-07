@@ -92,3 +92,64 @@ __device__ void q6k_head(const RowCall& rc, const signed char* q, const float* d
         store_sums<R, C>(acc, r, (int)lane, o, rc.total, ncols, add);
     }
 }
+
+// ---- mi50-qwen4: 512-wide K-quant rows on a 16-lane team (the fused step's down, kernels/int16.gpu down_pre) ----
+// Q6_K: lane p laid out as q6k_head's lane p (block p / 8, half (p / 4) % 2, positions 8 (p % 4) .. + 8 of all four quarters),
+// against one int8 twin column in shared memory (xq its 512 codes, xd its 16 block scales): the team's sum, in every lane of it.
+__device__ __forceinline__ float q6_team_dot(const Q6Run& w, unsigned p, const signed char* xq, const float* xd) {
+    const unsigned k = p >> 3, n = (p >> 2) & 1u, m = p & 3u, sel = 8 * (m >> 1);
+    const unsigned s0 = w.sc.x >> sel, s1 = w.sc.y >> sel;
+    const float sc[4] = {(float)(signed char)(s0 & 0xffu), (float)(signed char)((s0 >> 16) & 0xffu), (float)(signed char)(s1 & 0xffu), (float)(signed char)((s1 >> 16) & 0xffu)};
+    float a = 0.0f;
+#pragma unroll
+    for (int qq = 0; qq < 4; ++qq) {
+        const uint2 l = (qq & 1) ? w.hi : w.lo;
+        const unsigned ls = 4 * (qq >> 1), hs = 2 * qq, xb = 8 * k + 4 * n + qq;
+        const int v0 = (int)(((l.x >> ls) & 0x0F0F0F0Fu) | (((w.h.x >> hs) & 0x03030303u) << 4));
+        const int v1 = (int)(((l.y >> ls) & 0x0F0F0F0Fu) | (((w.h.y >> hs) & 0x03030303u) << 4));
+        const int2 x = *(const int2*)(xq + xb * 32 + 8 * m);
+        const int is = dot4_i8(v0, x.x, dot4_i8(v1, x.y, 0)) - 32 * dot4_i8(0x01010101, x.x, dot4_i8(0x01010101, x.y, 0));
+        a = fmaf(xd[xb], (float)is * sc[qq], a);
+    }
+    return wave_sum(a * __half2float(__ushort_as_half(w.d)), 8);
+}
+// Q5_K (176-byte blocks: d, dmin, 12 scale bytes, 32 bytes of fifth bits, 128 of nibbles; 16-byte aligned in an expert's rows):
+// lane p = (block p / 8, sub-block group h = (p / 4) % 2 of sub-blocks 4h .. 4h + 3, positions 8 (p % 4) .. + 8 of each): its
+// header, the nibble bytes of sub-blocks 4h, 4h + 1 and of 4h + 2, 4h + 3 at its positions, and the fifth bits at its positions.
+struct Q5Run {
+    uint4 hd;
+    uint2 q0, q1, h;
+};
+__device__ __forceinline__ Q5Run q5_run(const unsigned char* b, unsigned p) {
+    const unsigned hh = (p >> 2) & 1u, m = p & 3u;
+    Q5Run r;
+    r.hd = *(const uint4*)b;
+    r.q0 = *(const uint2*)(b + 48 + 64 * hh + 8 * m);
+    r.q1 = *(const uint2*)(b + 48 + 64 * hh + 32 + 8 * m);
+    r.h = *(const uint2*)(b + 16 + 8 * m);
+    return r;
+}
+__device__ __forceinline__ float q5_team_dot(const Q5Run& w, unsigned p, const signed char* xq, const float* xd) {
+    const unsigned kb = p >> 3, hh = (p >> 2) & 1u, m = p & 3u;
+    // A scale byte selected, not indexed: a register array indexed by a lane's value goes to scratch (as k45_scale_min).
+    const auto byte = [&](unsigned i) { return ((i < 4 ? w.hd.y : i < 8 ? w.hd.z : w.hd.w) >> (8 * (i & 3))) & 0xffu; };
+    const float d = __half2float(__ushort_as_half((unsigned short)(w.hd.x & 0xffff))), dmin = __half2float(__ushort_as_half((unsigned short)(w.hd.x >> 16)));
+    float a = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const unsigned j = 4 * hh + e;
+        unsigned sc, mn;
+        if (j < 4) sc = byte(j) & 63, mn = byte(j + 4) & 63;
+        else sc = (byte(j + 4) & 0xF) | ((byte(j - 4) >> 6) << 4), mn = (byte(j + 4) >> 4) | ((byte(j) >> 6) << 4);
+        const uint2 q = e < 2 ? w.q0 : w.q1;
+        const unsigned ns = 4 * (e & 1);
+        const int v0 = (int)(((q.x >> ns) & 0x0F0F0F0Fu) | (((w.h.x >> j) & 0x01010101u) << 4));
+        const int v1 = (int)(((q.y >> ns) & 0x0F0F0F0Fu) | (((w.h.y >> j) & 0x01010101u) << 4));
+        const unsigned xb = 8 * kb + j;
+        const int2 x = *(const int2*)(xq + xb * 32 + 8 * m);
+        const int is = dot4_i8(v0, x.x, dot4_i8(v1, x.y, 0)), xs = dot4_i8(0x01010101, x.x, dot4_i8(0x01010101, x.y, 0));
+        const float term = fmaf(d, (float)(is * (int)sc), -(dmin * (float)(xs * (int)mn)));
+        a = fmaf(xd[xb], term, a);
+    }
+    return wave_sum(a, 8);
+}
