@@ -17,13 +17,15 @@ the full record of experiments: `tools/mi50/README.md`.
   caches. Its README holds the benchmark tables. The llama.cpp port in `docker/llama-cpp` is the backup.
 - **Test VM**: `<test-vm>` (user `user`; ask the user for the password), Ubuntu, 46 GB RAM, 10 CPUs, the MI50 passed through.
   Working dir `/home/user/llmx`: `src/` is an rsync copy of this repo (not a git checkout; `tools/mi50/vm/sync.sh` from the
-  workstation with `SSHPASS` set), build dirs `src/build72` (current), `src/buildprod` (the 2026-12-06 production binary),
-  `src/buildb` (a baseline); `hc/` harness builds; `prof/` traces. Models: `/home/user/models/llmx` (prepared files: shard 1 with
+  workstation with `SSHPASS` set), build dirs `src/build76` (the 2026-12-07 overnight build), `src/buildp7` (the 2026-12-07
+  morning production binary), `src/buildprod` (2026-12-06), `src/build72`-`75` (overnight steps); `hc/` harness builds; `prof/` traces. Models: `/home/user/models/llmx` (prepared files: shard 1 with
   the hc matrices split, shard 2 the engram table), `/home/user/models/gguf` (Unsloth originals). Benchmark clients in
   `/home/user/bench` (`llmxbench.py`, `longctx2.py`).
 - **Scripts** (`tools/mi50/vm/`, copies of the VM's): `build.sh <dir>`, `run.sh <dir> args` (`LLMX_ENV`, `LLMX_ENV2`), `tg.sh`,
   `ppl.sh`, `spec.sh` (`DM`), `gen.sh`, `serve.sh`, `validate.sh`, `prof.sh` (`P`, `KV`), `profgen.sh`, `profserve.sh`, `hc.sh`,
-  `full.sh`. Trace analysis: `tools/mi50/{kstat,segs,gaps,kdiff,bursts}.py`, `attn.sh`.
+  `full.sh`, `ppl_prompt.sh` (prompt-path perplexity), `ab.sh` (interleaved A/B with medians), `cap.sh` (KV capacity at
+  production's flags), `final.sh` (gates + served comparison), `res.sh` (registers / scratch / LDS of a built module's kernels);
+  `tools/mi50/tilebench.cpp` times a prompt tile from a built module. Trace analysis: `tools/mi50/{kstat,segs,gaps,kdiff,bursts}.py`, `attn.sh`.
 
 ## Hardware facts
 
@@ -31,6 +33,10 @@ the full record of experiments: `tools/mi50/README.md`.
   1800 MHz under decode (dips to 1556), **power-capped at 178 W** (the board's maximum cap; cannot be raised). Forcing the
   `high` performance level changes nothing. Short harness kernels run at idle clocks (~0.9 GHz): harness times of latency-bound
   kernels understate their in-model speed.
+- **Decode speed is bimodal from process to process** (~111 vs ~121 tok/s tg128, stable within a process): in the slow mode the
+  SMU holds HBM at 800 MHz (fclk 1080) instead of 1000 (fclk 1278); every kernel is 4-15% slower. CPU pinning has no effect.
+  A/B decode only with interleaved repeats (`ab.sh`) and compare within a mode. Pinning mclk (`power_dpm_force_performance_level`
+  high, or manual + `pp_dpm_mclk` 2) should remove the slow mode; needs root on the VM, not yet tried (ask the user).
 - `s_memrealtime` ticks at **25 MHz** here (40 ns), not 100.
 - Unaligned dword / dwordx2 global loads work on gfx906 (ROCm's unaligned mode): a 2-byte aligned block format needs no 16-bit loads.
 - A wave's loads return in issue order; `__syncthreads` waits for all of them (`lds_sync` waits for LDS only).
@@ -66,7 +72,9 @@ never be fed on the device (`Model::feeds()` refuses lookup layers). `prepare-mo
    hide it), `full.sh` (served: prose / code / 12.7k prompt / 50k / 107k, three builds). Serving client numbers are noisy
    (acceptance varies); the server's own `request:` log line is truth. Kernel times: rocprofv3 (`prof.sh`, `profgen.sh`,
    `profserve.sh`), never `--profile`.
-4. **Tool calls** through Open WebUI (or `/v1/chat/completions` with `tools`, thinking off / high / xhigh).
+4. **Prompt path** (any prefill change; prompt bits may differ from decode's): `ppl_prompt.sh <dir> 4096 2` 4.731 and
+   `ppl_prompt.sh <dir> 8192 1` 3.944 on the 12-07 binary; a change of summation order moves them ~0.005-0.03.
+5. **Tool calls** through Open WebUI (or `/v1/chat/completions` with `tools`, thinking off / high / xhigh).
 
 Harness rule: time the engine's own kernel from its built module (`build*/generated/rocm/int16dot.hipfb`, `f32.hipfb`) and
 compile candidates with the engine's flags (`-DLLMX_DOT16` for the dot module) or comparisons are meaningless.
@@ -94,6 +102,17 @@ cycle's depth (`spec::draft_depths`), so `--draft-max` is a cap (`llmx generate`
 | hcx and MoE step kernels read their code into L2 first | 117.3 -> 119.2 |
 | `llmx_gated_delta_rule_short_v4` (GDN rerun, 4 columns a lane; `LLMX_NO_GDR4`) | 30 -> 22 us a layer; drafted code +5% |
 | a rerun's convs as one launch (`unordered` stretches; `LLMX_NO_RERUN_BATCH`) | rerun wall -26% |
+| upstream `gate/stack175` merged (dense causal tile for prompt rows, staged rows, Q4_K hand tile, ...) | pp512 1504 -> ~1600 |
+| scratch planner: Qwen4's dense-attention partials not reserved (its MTP block is QSA) | KV capacity at ubatch 512 224192 -> 262144, at 1024 172608 -> 245760, 1536 229376 |
+| prompt GDN at 16 columns a block, contiguous K runs (`llmx_gated_delta_rule_p16`; `LLMX_NO_GDR_P16`) | ~900 -> 790 us a layer at 512 rows; pp512 +2.5% |
+| prompt indexer scores, 8 lanes a group (`llmx_kv_index_scores_p`; `LLMX_NO_SCORES_P`; `scores16`, the same bits as the per-row kernel, behind it) | 64k prompt 1206 -> 1307 tok/s |
+| prompt sparse attention 8 heads a block, a wave a slot, base-2 softmax (`llmx_sparse_attention_vec256_g8w`; `LLMX_NO_G8W`) | 32k prompt 1139 -> 1185 |
+| `_g4`: ids staged in LDS, next K/V ahead, 2 waves a SIMD (same bits) | 32k prompt 1105 -> 1139 |
+| indexer selection 64 rows a call (`LLMX_SELECT_ROWS`) | +1% at 32k |
+| F32 / BF16 prompt products on the wide F32 tile (`llmx_bf16_wide_tile`; `LLMX_NO_WIDE_PROMPT`) | BF16 indexer projections 1690 -> 800 us a 1536-row call |
+| `qsa_prep` (q/k/indexer-q norm-ropes + KV write, one launch; `LLMX_NO_QSA_PREP`), gated sparse merge (`LLMX_NO_GATED_MERGE`) | decode +1.1%, +0.6% |
+| online-softmax rescale skipped below the running max (`attention_vec`, `sparse_vec_grouped`; same bits) | - |
+| production at `--ubatch 1536` (229k context, more than the old 224k) | 64k prompt +9% over 512 |
 
 Served (draft 3): official / 2026-12-06 / 2026-12-07 = prose 97.1 / 103.3 / 114.2, code 117.8 / 125.7 / 142.2, after a 12.7k
 prompt 100.3 / 111.3 / 122.3, after 107k 93.1 / 97.1 / 107.2 tok/s; prompts ~1500 tok/s (512), ~1070 (12.7k), 811 (107k).
@@ -113,13 +132,20 @@ prompt 100.3 / 111.3 / 122.3, after 107k 93.1 / 97.1 / 107.2 tok/s; prompts ~150
 - **GDN rerun batched over layers**: no faster (256-register waves); **per-row checkpoints instead of a rerun**: extra state
   writes cost about what the rerun costs. **Feeding the next pass on the device**: impossible (engram lookup on the host).
 - ROCm 10.1's compiler: decode -6% (build with ROCm 7.2.1, `Dockerfile.build`).
+- **Fused MoE step** (up and down in one launch behind a counter, `LLMX_FUSED_STEP`): ~1% slower than two launches; with the
+  down weights loaded before the wait (`LLMX_FUSED_PRE`) worse. **Chunked GDN** for prompts (`LLMX_GDN_CHUNK`): correct, pp512
+  -8% (the scan's 16-lane broadcast loads). **Prompt GDN at 16 lanes a column** (`LLMX_GDR_L16`): slower (983 vs 818 us).
+- **Q8_0 prompt tile** at 128 x 128 (8 x 8 a thread) or double-buffered 128 x 64: bit-identical, 6-12% slower than the tall
+  tile (~19 TOPS, 35% of int8 peak). **Union-tile sparse attention**: 8 consecutive rows' selections union to 2.3-2.8x one row's.
+- **G8 sparse attention**: prefetch 3 slots ahead, one readlane a head: no change (it is neither the gather depth nor the reduction).
 
 ## Ideas left (biggest first, all large)
 
 1. Fuse a layer's many kernels (~441 launches a token, each with a ramp and a chain) into fewer persistent kernels.
 2. A structurally different hc entry (it is 16% of a plain token, 21% of a verify).
 3. MoE as a different decomposition (expert-major across the step, overlapping the shared expert).
-4. Prefill was not worked on (+2% only).
+4. Prefill: the Q8_0 tall tile (22-31% of a prompt) and the per-row sparse attention (25% of a long prompt, random 512-byte K/V
+   gathers at ~200 GB/s) lead; then the routed K-quant tiles (~12%), the indexer scores (8% at 128k, growing with context), GDN (6%).
 
 ## Conventions
 
