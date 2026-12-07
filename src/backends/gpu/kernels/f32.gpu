@@ -3609,12 +3609,19 @@ __device__ inline void attention_vec(const float* Q, float* O, const void* kc, c
         float part = 0.0f;
         for (int e = 0; e < 8; ++e) part = fmaf(qv[e], k8[e], part);
         for (int o = LANES / 2; o > 0; o /= 2) part += shuffle_xor(part, o, LANES);
-        const float sc = part * scale, mn = fmaxf(m, sc);
-        const float corr = expf(m - mn), w = expf(sc - mn);
+        const float sc = part * scale;
         // The fused products are written out, so where this is inlined cannot choose which product the compiler fuses.
-        l = fmaf(l, corr, w);
-        for (int e = 0; e < 8; ++e) acc[e] = fmaf(w, v8[e], acc[e] * corr);
-        m = mn;
+        // mi50-qwen4: below the running maximum corr is exp(0) = 1, so l + w and acc + w v are the rescaled sums' bits without the rescale.
+        if (sc > m) {
+            const float mn = sc, corr = expf(m - mn), w = expf(sc - mn);
+            l = fmaf(l, corr, w);
+            for (int e = 0; e < 8; ++e) acc[e] = fmaf(w, v8[e], acc[e] * corr);
+            m = mn;
+        } else {
+            const float w = expf(sc - m);
+            l = l + w;
+            for (int e = 0; e < 8; ++e) acc[e] = fmaf(w, v8[e], acc[e]);
+        }
     }
     if (lid == stream * LANES) {
         ms[stream] = m;
@@ -3730,11 +3737,18 @@ __device__ inline void sparse_vec_grouped(const float* Q, float* O, const void* 
             float part = 0.0f;
             for (int e = 0; e < 8; ++e) part = fmaf(qv[g][e], k8[e], part);
             for (int o = LANES / 2; o > 0; o /= 2) part += shuffle_xor(part, o, LANES);
-            const float sc = part * scale, mn = fmaxf(m[g], sc);
-            const float corr = expf(m[g] - mn), w = expf(sc - mn);
-            l[g] = fmaf(l[g], corr, w);
-            for (int e = 0; e < 8; ++e) acc[g][e] = fmaf(w, v8[e], acc[g][e] * corr);
-            m[g] = mn;
+            const float sc = part * scale;
+            // mi50-qwen4: attention_vec's skip of the rescale of 1 below the running maximum, the same bits.
+            if (sc > m[g]) {
+                const float mn = sc, corr = expf(m[g] - mn), w = expf(sc - mn);
+                l[g] = fmaf(l[g], corr, w);
+                for (int e = 0; e < 8; ++e) acc[g][e] = fmaf(w, v8[e], acc[g][e] * corr);
+                m[g] = mn;
+            } else {
+                const float w = expf(sc - m[g]);
+                l[g] = l[g] + w;
+                for (int e = 0; e < 8; ++e) acc[g][e] = fmaf(w, v8[e], acc[g][e]);
+            }
         }
     }
     if (lid == stream * LANES)
@@ -4150,11 +4164,18 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_attention_gated256(c
         float part = 0.0f;
         for (int e = 0; e < 8; ++e) part = fmaf(qv[e], k8[e], part);
         for (int o = LANES / 2; o > 0; o /= 2) part += shuffle_xor(part, o, LANES);
-        const float sc = part * scale, mn = fmaxf(m, sc);
-        const float corr = expf(m - mn), w = expf(sc - mn);
-        l = fmaf(l, corr, w);
-        for (int e = 0; e < 8; ++e) acc[e] = fmaf(w, v8[e], acc[e] * corr);
-        m = mn;
+        const float sc = part * scale;
+        // mi50-qwen4: attention_vec's skip of the rescale of 1 below the running maximum, the same bits.
+        if (sc > m) {
+            const float mn = sc, corr = expf(m - mn), w = expf(sc - mn);
+            l = fmaf(l, corr, w);
+            for (int e = 0; e < 8; ++e) acc[e] = fmaf(w, v8[e], acc[e] * corr);
+            m = mn;
+        } else {
+            const float w = expf(sc - m);
+            l = l + w;
+            for (int e = 0; e < 8; ++e) acc[e] = fmaf(w, v8[e], acc[e]);
+        }
     }
     if (lid == stream * LANES) {
         ms[stream] = m;
