@@ -1138,6 +1138,59 @@ extern "C" __global__ void llmx_norm_rope_kv(float* q, unsigned long long q_stri
     kv_store(vc, out, vt, v_half);
 }
 
+// mi50-qwen4: a QSA layer's partial norm-ropes and KV write in one launch (Backend::qsa_prep): a block a (row, head), the first n_head
+// heads q's (from raw, a head beside its gate, into query), then k's (in place, then written with v's head into the row's KV block
+// as llmx_norm_rope_kv writes them), then the indexer q's (in place); each head through norm_rope_held as llmx_norm_rope takes it,
+// so the same values as the three norm_rope launches and llmx_kv_write.
+struct QsaArgs {
+    float* query;
+    const float* raw;
+    float* k;
+    const float* v;
+    float* iq;
+    const float* qw;
+    const float* kw;
+    const float* iw;
+    const float* cos;
+    const float* sin;
+    const unsigned* pos;
+    void* kc;
+    void* vc;
+    const int* blocks;
+    const int* slots;
+    int H, D, HK, IH, I, half, bt, k_half, v_half;
+    float eps;
+};
+extern "C" __global__ void llmx_qsa_prep(QsaArgs a) {
+    __shared__ float lds[kThreads];
+    __shared__ float hs[kThreads];
+    __shared__ float os[kThreads];
+    const unsigned long long r = blockIdx.x;
+    int h = blockIdx.y;
+    const int t = threadIdx.x;
+    const float* c = a.cos + (unsigned long long)a.pos[r] * a.half;
+    const float* s = a.sin + (unsigned long long)a.pos[r] * a.half;
+    if (h < a.H) {
+        norm_rope_held(a.query + r * a.H * a.D + (unsigned long long)h * a.D, a.raw + r * 2 * a.H * a.D + (unsigned long long)h * 2 * a.D, a.D, a.half, a.qw, a.eps, c, s, lds, hs, os);
+        return;
+    }
+    h -= a.H;
+    if (h < a.HK) {
+        const unsigned long long in = (r * a.HK + h) * a.D;
+        const int blk = a.blocks[r], slot = a.slots[r];
+        const float vt = t < a.D ? a.v[in + t] : 0.0f;
+        norm_rope_held(a.k + in, a.k + in, a.D, a.half, a.kw, a.eps, c, s, lds, hs, os);
+        if (t >= a.D) return;
+        const unsigned long long out = (((unsigned long long)blk * a.HK + h) * a.bt + slot) * a.D + t;
+        kv_store(a.kc, out, os[t], a.k_half);
+        kv_store(a.vc, out, vt, a.v_half);
+        return;
+    }
+    h -= a.HK;
+    float* head = a.iq + (r * a.IH + h) * a.I;
+    norm_rope_held(head, head, a.I, a.half, a.iw, a.eps, c, s, lds, hs, os);
+}
+
 // Rows of an F32 table: dst row i = table row ids[i], `nin` floats each, and a zero row for an id of `nrows` or more.
 extern "C" __global__ void llmx_gather(float* dst, const float* table, const unsigned* ids, unsigned long long width, unsigned nrows) {
     const unsigned long long i = blockIdx.y, j = (unsigned long long)blockIdx.x * kThreads + threadIdx.x;
@@ -3730,8 +3783,11 @@ LLMX_SPARSE_VEC_GROUPED(llmx_sparse_attention_vec256_g4, 256, 4)
 
 // The splits of one (row, head) merged (the Vulkan split merge's order, attention_merge.comp): the largest maximum, then the sums in split order, a split without tokens weighing nothing.
 // SPARSE gives zeros for a row whose splits saw no selected id.
+// mi50-qwen4: with `gate` (Qwen4's output gate, a head's 256 values at row * gs + head * ghs) the merged value takes llmx_sigmoid_mul's factor
+// and its twin as sigmoid_mul writes it (twin_at with `major`), so a decode's merge and gate are one launch with sigmoid_mul's bits.
 template <int DIM, bool SPARSE>
-__device__ inline void attention_vec_merge(const float* partials, float* O, const int* rows, int n_head, int nsplit, void* tq, float* td, void* ts, int tlevel, const TwinMap* tm) {
+__device__ inline void attention_vec_merge(const float* partials, float* O, const int* rows, int n_head, int nsplit, void* tq, float* td, void* ts, int tlevel, const TwinMap* tm,
+                                           const float* gate = nullptr, unsigned long long gs = 0, unsigned long long ghs = 0, int major = 0) {
     __shared__ float sw[kThreads], sl[kThreads];
     const int ch = blockIdx.x, h = ch % n_head, r = SPARSE ? ch / n_head : rows[ch / n_head], lid = threadIdx.x;
     const unsigned long long rh = (unsigned long long)r * n_head + h;
@@ -3753,6 +3809,12 @@ __device__ inline void attention_vec_merge(const float* partials, float* O, cons
         A = fmaf(base[i * (DIM + 2) + 2 + lid], c, A);
     }
     const float o = SPARSE && !(L > 0.0f) ? 0.0f : A / L;
+    if (gate) {
+        const float v = o * (1.0f / (1.0f + expf(-gate[(unsigned long long)r * gs + (unsigned long long)h * ghs + lid])));
+        O[rh * DIM + lid] = v;
+        twin_at(v, rh * DIM + lid, tq, td, ts, tlevel, *tm, major);
+        return;
+    }
     O[rh * DIM + lid] = o;
     twin_at(o, rh * DIM + lid, tq, td, ts, tlevel, tm);
 }
@@ -3775,6 +3837,11 @@ extern "C" __global__ void llmx_sparse_attention_vec_merge(const float* partials
 }
 extern "C" __global__ void llmx_sparse_attention_vec_merge256(const float* partials, float* O, int n_head, int nsplit) {
     attention_vec_merge<256, true>(partials, O, nullptr, n_head, nsplit, nullptr, nullptr, nullptr, 0, nullptr);
+}
+// mi50-qwen4: the sparse merge with Qwen4's output gate and the gated output's twin (attention_vec_merge's gate; Backend::sparse_attention_gated).
+extern "C" __global__ void llmx_sparse_attention_vec_merge256_gated(const float* partials, float* O, int n_head, int nsplit, const float* gate, unsigned long long gs,
+                                                                     unsigned long long ghs, void* tq, float* td, void* ts, int tlevel, LLMX_GRID_CONST TwinMap tm, int major) {
+    attention_vec_merge<256, true>(partials, O, nullptr, n_head, nsplit, tq, td, ts, tlevel, &tm, gate, gs, ghs, major);
 }
 
 // The parts of G heads merged by the last block of their group with attention_vec_merge's arithmetic (docs/src/backends-gpu.md, attention with terms).
