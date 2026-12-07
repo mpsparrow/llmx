@@ -126,6 +126,9 @@ Results as measured, one line a change (switches in `backend_core.hpp`; "opt-in"
   ~1 TFLOP/s): BF16 indexer projections 1690 -> 799 us a 1536-row call; +0.4% at 64k.
 - **ubatch** at 64k (build75): 512 1107, 1024 1178, 1536 1206 tok/s; selection at 128 rows a call: +0.6% at 128k but the state
   and scores cost 16.7k tokens of context (229376 -> 212672): left at 64.
+- After deploying: g8w with the queries in LDS and two fixed K/V buffers (128 registers, no spill): 1288 vs 1313 tok/s at 64k
+  (slower). The tall Q8_0 tile bounded to 3 waves a SIMD: 84 registers and 124 bytes of scratch (not run). Note that
+  `LLMX_TILE8_BOUNDS` expands to `__launch_bounds__(kThreads)` under HIP: its blocks argument does nothing there.
 - **Final (build76, deployed)**: decode ppl 5.60519 (= production's), drafting identity DM 3 / 5, prompt ppl 4096x2 4.7383 (4.7308),
   8192 3.9547 (3.9442). Served against the morning's production binary (ubatch 512 vs 1536): 171k prompt 700 -> 1169 tok/s,
   107k 802 -> 1233, 50k 925 -> 1299, 12.7k 1053 -> 1383; prose 108.2 -> 118.5, code 134.0 -> 144.5 (the morning binary ran in
