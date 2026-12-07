@@ -4339,7 +4339,7 @@ public:
                 if (count) {
                     const Args sargs(qr, aux, sc, blocks, hist, groups, heads, dim, compression, bt, block_floats, rows_floats, scale, skip);
                     // mi50-qwen4: the call's rows in one block row, each key read once for all of them (kernels/f32.gpu, llmx_kv_index_scores16).
-                    if (rows > 1 && heads * dim <= 512 && kernels_[kKvIndexScores16] && scores16_on_) {   // up to 64 rows (kernels/f32.gpu)
+                    if (rows >= 16 && heads * dim <= 512 && kernels_[kKvIndexScores16] && scores16_on_) {   // prompt calls, up to 64 rows (kernels/f32.gpu); a verify window keeps the per-row grid
                         unsigned nr = u32(rows);
                         const Args s16(qr, aux, sc, blocks, hist, groups, heads, dim, compression, bt, block_floats, rows_floats, scale, skip, nr);
                         launch(kKvIndexScores16, u32((count + 31) / 32), 1, s16);
