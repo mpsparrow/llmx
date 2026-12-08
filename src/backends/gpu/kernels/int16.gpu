@@ -818,6 +818,52 @@ constexpr int kSumBias = 0x4B400000;
 template <bool BIASED> __device__ inline float sum_float(int v) { return BIASED ? __int_as_float(v) - 12582912.0f : (float)v; }
 // A scale times an integer sum, under BIASED one fma against the scale times 1.5 * 2^23, which rounds the product once wherever the scale times 3 is exact, as for a half scale times a byte (docs/PRECISION.md).
 template <bool BIASED> __device__ inline float scaled_sum(float ds, int v) { return BIASED ? fmaf(ds, __int_as_float(v), -12582912.0f * ds) : ds * (float)v; }
+// A tile thread's four adjacent outputs from oo, a multiple of 4, as one 16-byte store for each row row(j) with the scalar stores' values val(j), where nout and the destination keep every row 16-byte aligned, else false and no store.
+// A routed call writes y whole (one part, no add) at its entries' rows, a dense one y, added to under add, or its part's partials; one store writes whole 64-byte lines where four scalar ones each wrote a quarter (docs/DEVICE-TUNING.md).
+template <bool ROUTED, int TJ, typename Row, typename Val>
+__device__ __forceinline__ bool quad_store(const TileCall& c, unsigned pi, unsigned long long nout, unsigned long long nrows, unsigned long long oo, const unsigned* ent, Row row, Val val) {
+    if constexpr (ROUTED) {
+        // Kept as one condition and one guarded store: any other shape moved the compiled routed tiles.
+        if (c.parts != 1 || c.add || nout % 4 != 0 || ((unsigned long long)c.y[pi] & 15) != 0) return false;
+        if (oo >= nout) return true;
+        float* yb = c.y[pi] + oo;
+        for (int j = 0; j < TJ; ++j) {
+            const unsigned long long b = row(j);
+            if (b < nrows) *(float4*)(yb + ent[b] * nout) = val(j);
+        }
+        return true;
+    } else {
+        float* y = c.y[pi];
+        if (c.parts > 1) {
+            // The part's partials at the scalar stores' offset.
+            unsigned long long before = 0;
+            for (unsigned p = 0; p < pi; ++p) before += c.nout[p];
+            y = c.partials + c.parts * nrows * before + blockIdx.z * nrows * nout;
+        }
+        if (nout % 4 != 0 || ((unsigned long long)y & 15) != 0) return false;
+        if (oo >= nout) return true;
+        const bool add = c.parts == 1 && c.add;
+        float* yb = y + oo;
+        for (int j = 0; j < TJ; ++j) {
+            const unsigned long long b = row(j);
+            if (b >= nrows) continue;
+            float4* const p = (float4*)(yb + b * nout);
+            float4 v = val(j);
+            if (add) {
+                const float4 old = *p;
+                v = make_float4(old.x + v.x, old.y + v.y, old.z + v.z, old.w + v.w);
+            }
+            *p = v;
+        }
+        return true;
+    }
+}
+// The dense tiles take quad_store on gfx906 alone, the target it was measured on (docs/DEVICE-TUNING.md).
+#if defined(__gfx906__)
+constexpr bool kDenseQuads = true;
+#else
+constexpr bool kDenseQuads = false;
+#endif
 
 // The prompt tile in the Vulkan tile's design: a block of 256 threads 64 outputs by 64 rows, each thread 4 by 4, the steps staged k-major in shared memory.
 // Each output sums its blocks in order, acc = fma(dw * dx, isum, acc), so a row gives the same bits wherever the tile falls; routed, a block row is a group.
@@ -1111,6 +1157,12 @@ __device__ void q8_0_tile(const TileCall& c, const QT* q, const float* dx, const
             else rows(std::integral_constant<int, TJ>{});
         }
         __syncthreads();
+    }
+    if constexpr ((ROUTED || kDenseQuads) && TO == 4 && !MMA) {
+        // A thread's outputs i are out_at(i), adjacent from tr * 4, and o0 is a multiple of OUTS.
+        static_assert(OUTS % 4 == 0, "a quad store needs 4-aligned output tiles");
+        if (quad_store<ROUTED, TJ>(c, pi, nout, nrows, o0 + out_at(0), ent, [&](int j) { return b0 + row_of(rat(0, j)); }, [&](int j) { return make_float4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]); }))
+            return;
     }
     unsigned long long before = 0;
     for (unsigned p = 0; p < pi; ++p) before += c.nout[p];
@@ -3064,7 +3116,7 @@ template <typename KT> struct StreamDecode;
 #if GPU_IMMA8
 template <typename KT, bool ROUTED, int ROWS, int OUTS>
 __device__ void k_mma(const TileCall& c, const signed char* q, const float* dx, const TileGroups& tg);
-template <typename KT, typename QT, bool ROUTED, int ROWS>
+template <typename KT, typename QT, bool ROUTED, int ROWS, typename RAW = KRaw<KT>>
 __device__ void k_vec(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg);
 
 // The prompt K tile on the tensor-core builds: the 8-bit twin in k_mma, at 64 or 128 outputs, the 16-bit twin in k_vec at 64.
@@ -3075,7 +3127,7 @@ __device__ void k_tile(const TileCall& c, const QT* q, const float* dx, const Ti
     if constexpr (sizeof(QT) == 1 && (KRaw<KT>::halves == 1 || KRaw<KT>::offset != 0)) k_mma<KT, ROUTED, ROWS, OUTS>(c, q, dx, tg);
     else k_vec<KT, QT, ROUTED, ROWS>(c, q, dx, tg);
 }
-#define LLMX_KVEC template <typename KT, typename QT, bool ROUTED, int ROWS, typename RAW = KRaw<KT>> __device__ void k_vec(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg)
+#define LLMX_KVEC template <typename KT, typename QT, bool ROUTED, int ROWS, typename RAW> __device__ void k_vec(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg)
 #else
 // Without tensor cores k_tile is the vector body itself, with no call between, so the HIP builds keep their code objects.
 #define LLMX_KVEC template <typename KT, typename QT, bool ROUTED = false, int ROWS = kTileRows, int COLUMNS = 4, typename RAW = KRaw<KT>> __device__ void k_tile(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg = TileGroups{})
@@ -3289,21 +3341,17 @@ LLMX_KVEC {
         }
         __syncthreads();
     }
+    // Among the dense K-quant tiles the quad stores serve the Q4_K 16-bit one alone.
+    if constexpr ((ROUTED || (kDenseQuads && __is_same(KT, rq::Q4_K) && sizeof(QT) == 2)) && TO == 4) {
+        // oo is a multiple of 4: o0 is one of OUTS, and out_at(0) is tr * 4 outside the quads build.
+        static_assert(OUTS % 4 == 0 && !QUADS, "a quad store needs 4-aligned output tiles");
+        const auto out = [&](int i, int j) { return k_out<KT>(acc[i][j], c.f[pi]); };
+        if (quad_store<ROUTED, TJ>(c, pi, nout, nrows, o0 + out_at(0), ent, [&](int j) { return b0 + row_at(j); }, [&](int j) { return make_float4(out(0, j), out(1, j), out(2, j), out(3, j)); }))
+            return;
+    }
     unsigned long long before = 0;
     for (unsigned p = 0; p < pi; ++p) before += c.nout[p];
-    // A routed entry's four outputs are adjacent (out_at), so one 16-byte store writes them when its row is 16-byte aligned; the values are the scalar path's.
-    const bool quad_store = ROUTED && TO == 4 && c.parts == 1 && !c.add && nout % 4 == 0 && ((unsigned long long)c.y[pi] & 15) == 0;
     for (int j = 0; j < TJ; ++j) {
-        if constexpr (ROUTED && TO == 4) {
-            // oo is a multiple of 4: o0 is one of OUTS, and out_at(0) is tr * 4 outside the quads build.
-            static_assert(OUTS % 4 == 0 && !QUADS, "a quad store needs 4-aligned output tiles");
-            if (quad_store) {
-                const unsigned long long oo = o0 + out_at(0), bb = b0 + row_at(j);
-                if (oo >= nout || bb >= nrows) continue;
-                *(float4*)(c.y[pi] + ent[bb] * nout + oo) = make_float4(k_out<KT>(acc[0][j], c.f[pi]), k_out<KT>(acc[1][j], c.f[pi]), k_out<KT>(acc[2][j], c.f[pi]), k_out<KT>(acc[3][j], c.f[pi]));
-                continue;
-            }
-        }
         for (int i = 0; i < TO; ++i) {
             const unsigned long long oo = o0 + out_at(i), bb = b0 + row_at(j);
             if (oo >= nout || bb >= nrows) continue;
@@ -6317,31 +6365,31 @@ __device__ inline void down_rows1(const MfDown& a) {
 } // namespace
 
 // The fused decode moe_step (backend_core.hpp moe_step): gate+up of every routed entry with the shared expert as the last block row, then the down with the combine and the shared down.
-// The _w builds, the builds a chain count (_c2, _c4) and the grid with block rows fastest are described in docs/src/backends-gpu.md (moe_step).
-// mi50-qwen4: each step kernel first reads its code (8-22 KB of straight-line code, run once a call behind the step's expert weights,
-// which push it out of L2 between calls) into L2, as llmx_hcx_entry does (kernels/mi50_hcx.h; port.h, GPU_CODE_PREFETCH_TO).
-#define LLMX_STEP_CODE(stop) GPU_CODE_PREFETCH_TO(stop, threadIdx.x + 256u * ((blockIdx.x + blockIdx.y) % 2u), 512u)
+// The _w builds, the builds a chain count (_c2, _c4), the grid with block rows fastest and the code prefetch are described in docs/src/backends-gpu.md (moe_step).
+
+// Each thread loads one 64 B line of the build's code into L2, up to the stop function after it, as the compiler may place code past the last statement.
+#define LLMX_STEP_CODE(stop) const unsigned pf = GPU_CODE_PREFETCH_TO(stop, blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * threadIdx.x), 448u)
 #define LLMX_STEP_UP_CN(name, KT, CN, QT)                                                                \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_up_##name(MfGateUpS a) {              \
-        const unsigned pf = LLMX_STEP_CODE(llmx_moe_step_up_##name##_stop);                               \
+        LLMX_STEP_CODE(llmx_moe_step_up_##name##_stop);                                                   \
         if (blockIdx.x < a.s.rows && !a.s.typed) shared_gate_up<2, 1>(a.s, blockIdx.y, blockIdx.x);       \
         else gate_up<KT, 2, 1, CN, QT>(a, blockIdx.y, blockIdx.x);                                        \
         code_keep(pf);                                                                                    \
     }                                                                                                     \
     GPU_CODE_STOP(llmx_moe_step_up_##name##_stop)                                                         \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_up_##name##_w(MfGateUpS a) {          \
-        const unsigned pf = LLMX_STEP_CODE(llmx_moe_step_up_##name##_w_stop);                             \
+        LLMX_STEP_CODE(llmx_moe_step_up_##name##_w_stop);                                                 \
         if (blockIdx.x < a.s.rows && !a.s.typed) shared_gate_up<kSteps, 2>(a.s, blockIdx.y, blockIdx.x);  \
         else gate_up<KT, kSteps, 2, CN, QT>(a, blockIdx.y, blockIdx.x);                                   \
         code_keep(pf);                                                                                    \
     }                                                                                                     \
     GPU_CODE_STOP(llmx_moe_step_up_##name##_w_stop)
-#define LLMX_STEP_DOWN_CN(name, KT, CN, QT)                                                               \
-    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_down_##name(MfDown a) {              \
-        const unsigned pf = LLMX_STEP_CODE(llmx_moe_step_down_##name##_stop);                             \
-        down<KT, CN, QT>(a, blockIdx.x, blockIdx.y);                                                      \
-        code_keep(pf);                                                                                    \
-    }                                                                                                     \
+#define LLMX_STEP_DOWN_CN(name, KT, CN, QT)                                                    \
+    extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_down_##name(MfDown a) {     \
+        LLMX_STEP_CODE(llmx_moe_step_down_##name##_stop);                                       \
+        down<KT, CN, QT>(a, blockIdx.x, blockIdx.y);                                                             \
+        code_keep(pf);                                                                          \
+    }                                                                                           \
     GPU_CODE_STOP(llmx_moe_step_down_##name##_stop)
 #define LLMX_STEP(name, KT, QT)                   \
     LLMX_STEP_UP_CN(name, KT, 1, QT)              \
@@ -6427,6 +6475,7 @@ extern "C" __global__ void __launch_bounds__(576) llmx_moe_step_down1_q6_k(MfDow
 extern "C" __global__ void __launch_bounds__(320) llmx_moe_step_down_q8_0_p16(MfDown a) {
     constexpr unsigned KM = 8, FFM = 256, RB = 8, NT = 256, P = 16, SLOTS = NT / P, TPL = RB * KM / SLOTS;
     static_assert(SLOTS * TPL == RB * KM && P * 16 == FFM, "the tasks are KM picks of RB rows, and the P lanes' half blocks a row of FFM values");
+    LLMX_STEP_CODE(llmx_moe_step_down_q8_0_p16_stop);
     __shared__ int4 lq[KM * FFM / 16];
     __shared__ float ld[KM * FFM / 32];
     __shared__ float part[RB * KM];
@@ -6500,7 +6549,9 @@ extern "C" __global__ void __launch_bounds__(320) llmx_moe_step_down_q8_0_p16(Mf
         const float c = y0 + s;
         *y = c + shv[t];
     }
+    code_keep(pf);
 }
+GPU_CODE_STOP(llmx_moe_step_down_q8_0_p16_stop)
 // The f16 class's builds of the K-quants, the types a fixture reaches: the int16 twin of h and of the acts, staged at two bytes a value (backend_core.hpp TwinKernels step_up16).
 LLMX_STEP(q4_k16, rq::Q4_K, short)
 LLMX_STEP(q5_k16, rq::Q5_K, short)

@@ -12,6 +12,7 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 
 - MI50 runs its gfx906 kernel set by default with the same results, and `--kernels generic` turns it off ([USAGE](docs/USAGE.md)).
 - At int8 on MI50, Qwen4 Q4_K matrices are repacked in place for faster decode ([Q4_K repack](docs/src/backends-gpu.md#q4_k-repack)).
+- `--lookup-storage host` keeps a model's lookup tables in host memory and copies each pass's rows to the GPUs, freeing their memory ([usage](docs/USAGE.md)).
 - `llmx pull` resumes an interrupted download, splits its slowest range across idle streams and shows live progress ([pull](docs/USAGE.md#llmx-pull)).
 - Qwen4 and Qwen4-MoE models run as `qwen4exp`, from files with their projection pairs split or merged ([Qwen4 files](docs/QWEN38-FLASH.md#14-qwen4-files)).
 - `serve` and `chat` run on Qwen4 files: the chat renderer takes Jinja's `sort` filter ([chat renderer](docs/src/inference-chat.md)).
@@ -30,12 +31,17 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 
 ### Changed
 
+- Qwen4-35B-A3B decodes up to about 2% faster at int8 on two MI50s ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B prompts of 1500 to 2048 tokens read 11 to 17% faster at int8 on two MI50s over ROCm ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B prompts read about 1.5% faster on two MI50s over ROCm ([GPU kernels](docs/src/backends-gpu.md)).
+- Qwen4-35B-A3B Q4_K_M prompts read up to 5% faster on two MI50s at `--dtype int8` ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q8_0 decodes about 3% faster on two MI50s at `--dtype int8` ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q8_0 decodes about 6% faster again on two MI50s at `--dtype int8` ([GPU kernels](docs/src/backends-gpu.md)).
+- Serving Qwen4-35B-A3B Q8_0 on two MI50s is about 17% faster ([plain host memory](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q4_K_M decodes about 36% faster on two MI50s, and Qwen3.6-35B-A3B Q4_K_M about 23% ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q4_K_M prompts read 2 to 4.5% faster at int8 on two MI50s over ROCm, with wider routed expert stores ([kernel](docs/src/backends-gpu.md)).
+- Qwen4-35B-A3B Q8_0 prompts read 6 to 8% faster at int8 on two MI50s over ROCm ([kernel](docs/src/backends-gpu.md)).
+- Qwen4-35B-A3B Q4_K_M prompts read 0.3 to 0.9% slower at int8 on two MI50s over ROCm; the cause is being traced ([status](docs/STATUS.md)).
 - Qwen4-35B-A3B Q4_K_M decodes up to about 2% faster at int8 on two MI50s over ROCm ([GPU kernels](docs/src/backends-gpu.md)).
 - Long prompts over four MI50s read in larger passes by default, about 1 to 5% faster ([placement](docs/src/model-place.md)).
 - Inkling-2-Mini decodes about 6% faster on two MI50s (96.6 to 102.8 tok/s) and 5% on four ([kernel](docs/src/backends-gpu.md)).
@@ -97,6 +103,7 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 
 ### Fixed
 
+- `bench --model --seqs N` no longer runs out of device memory at long prompts ([CLI](docs/src/cli-main.md)).
 - An idle `serve` no longer holds its lock while it takes host cache memory ahead, which kept new requests waiting up to 42 s ([server](docs/src/server.md)).
 - Decode over two R9700 cards on Windows no longer runs at the idle clock ([Vulkan backend](docs/src/backends-vulkan.md)).
 - `serve` without `--kv-tokens` places lookup tables on the devices before sizing the KV pool, which keeps at least 8192 tokens ([serve](docs/USAGE.md)).

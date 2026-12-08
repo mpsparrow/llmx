@@ -21,6 +21,23 @@ MIXES, MIX_BUNDLES = ["llmx_hc_mix_q8", "llmx_hc_join_q8"], ["int16.hipfb", "int
 LANE_SPILLS = ["llmx_hc_join_q8"]
 # The 64-lane targets, the only ones its body is built for.
 MIX_TARGETS = ["gfx906", "gfx942"]
+# A routed tile thread writes its four adjacent outputs of a row as one 16-byte store, one a row it holds (4 in a tile, 2 in a mid), beside the scalar twin (kernels/int16.gpu, quad_store).
+QUAD, QUAD_ROWS = re.compile(r"llmx_\w+_routed_(tile|mid)(?:8|16)$"), {"tile": 4, "mid": 2}
+# The routed tiles Qwen4-35B-A3B's Q8_0 and Q4_K_M prompt passes run, which every target the int16 modules hold must have.
+QUAD_HELD = ["llmx_q8_0_routed_tile8", "llmx_q8_0_routed_tile16", "llmx_q8_0_routed_mid16", "llmx_q4_k_routed_tile8", "llmx_q4_k_routed_mid8", "llmx_q6_k_routed_tile8", "llmx_q6_k_routed_mid8"]
+# The dense prompt tiles that take the same stores on gfx906 alone (kDenseQuads), a store for each of a thread's 4 rows, which the int16 modules must hold there.
+QUAD_DENSE, QUAD_DENSE_TARGET = ["llmx_q8_0_tile8", "llmx_q8_0_tile16", "llmx_q4_k_tile16"], "gfx906"
+# The global stores of 16 bytes and of 4 as gfx9 and gfx11 spell them.
+QUAD_WIDE, QUAD_SCALAR = ("global_store_dwordx4 ", "global_store_b128 "), ("global_store_dword ", "global_store_b32 ")
+# The fused MoE step's route builds, and its expert product builds in the int16 modules, read their code to a stop function after each build.
+STEP_ROUTES = ["llmx_moe_step_route" + s for s in ["", "_f16_f32", "_f32_f16", "_bf16_f32", "_f32_bf16", "_f16_f16", "_bf16_f16", "_f16_bf16", "_bf16_bf16"]]
+KERNELS += STEP_ROUTES
+STOPPED += STEP_ROUTES
+STEP = re.compile(r"^llmx_moe_step_(up|down)_\w*(?<!_stop)$")
+# The builds a Q8_0 MoE decode runs, which the int16dot module, built for gfx906 alone, must hold.
+STEP_GATE, STEP_TARGET = ["llmx_moe_step_up_q8_0_w", "llmx_moe_step_down_q8_0_p16"], "gfx906"
+# A step build's prefetch reads at most 448 lines of 64 bytes, so a longer build would leave its tail unread.
+STEP_CAP = 448 * 64
 # The end label sits at the kernel's last statement, so only its epilogue lies past it.
 END_SLACK = 64
 # The draws flush the member's host data path after each of their two phases (docs/src/backends-gpu.md, the collective).
@@ -179,6 +196,24 @@ def prefetch_finding(dis, start, size, slack=END_SLACK):
     if last > end:
         return "last read 0x%x past the symbol end 0x%x" % (last, end)
     return None
+
+
+def symbol_text(dis, name):
+    """The lines of one symbol's disassembly in a whole object's, from its label to the next."""
+    out, on = [], False
+    for l in dis.splitlines():
+        if l.endswith(">:"):
+            on = l.split("<", 1)[-1][:-2] == name
+        if on:
+            out.append(l)
+    return "\n".join(out)
+
+
+def step_finding(dis, name, start, size):
+    """None when one step build of a whole object's disassembly reads its code to its stop function within the prefetch's cap, else what is wrong."""
+    if size > STEP_CAP:
+        return "%d bytes, past the prefetch's %d" % (size, STEP_CAP)
+    return prefetch_finding(symbol_text(dis, name), start, size, 0)
 
 
 def early_finding(dis):
@@ -477,6 +512,13 @@ def register_finding(dis, meta, kd):
     return ", ".join(wrong) or None
 
 
+def quad_finding(dis, rows):
+    """None when the kernel holds at least one 16-byte global store a row of the thread and scalar ones beside them, else what is wrong."""
+    ins = [m.group(1).strip() + " " for m in (INS.search(l) for l in dis.splitlines()) if m]
+    wide, scalar = sum(t.startswith(QUAD_WIDE) for t in ins), sum(t.startswith(QUAD_SCALAR) for t in ins)
+    return None if wide >= rows and scalar else "%d 16-byte and %d 4-byte global stores, want at least %d and some" % (wide, scalar, rows)
+
+
 def tile_finding(notes, dis, kd, name=TILE, held=TILE_META, counts=TILE_CODE):
     """None when an assembly kernel's metadata, descriptor, registers, waits and instruction counts are the ones held, else what is wrong."""
     # A code object may hold several kernels, so the keys are the named kernel's own.
@@ -544,6 +586,10 @@ def planted():
     stop = lambda lit: dis((0x1100, "s_getpc_b64 s[4:5]"), (0x1104, "s_mov_b32 s6, 0x%x" % lit))
     for name, text, fails in (("stop exact", stop(0x1efc), False), ("stop short", stop(0x1ef8), True), ("stop label", good, True), ("stop past", stop(0x1f00), True)):
         if (prefetch_finding(text, start, size, 0) is not None) != fails:
+            bad.append(name)
+    two = "0000000000000800 <a>:\n" + dis((0x800, "s_endpgm")) + "0000000000001000 <b>:\n" + stop(0x1efc)
+    for name, sym, n, fails in (("step own", "b", size, False), ("step other", "a", size, True), ("step long", "b", STEP_CAP + 64, True)):
+        if (step_finding(two, sym, start, n) is not None) != fails:
             bad.append(name)
     pf = [(0x100, "s_getpc_b64 s[8:9]"), (0x104, "s_mov_b32 s7, 0x508c")]
     early = {
@@ -709,6 +755,12 @@ def planted():
     for name, (code, notes, target, fails) in rows.items():
         if (row_finding(code, notes, target) is not None) != fails:
             bad.append(name)
+    wide, b128, narrow, b32 = "global_store_dwordx4 v[2:3], v[4:7], off", "global_store_b128 v[2:3], v[4:7], off", "global_store_dword v[2:3], v4, off", "global_store_b32 v[2:3], v4, off"
+    quads = {"quad both": ([wide, wide, narrow], False), "quad gfx11 both": ([b128, b128, b32], False), "quad scalar only": ([narrow, narrow], True), "quad wide only": ([wide, wide], True),
+             "quad a row short": ([wide, narrow], True), "quad two-word store": (["global_store_dwordx2 v[2:3], v[4:5], off", wide, narrow], True)}
+    for name, (code, fails) in quads.items():
+        if (quad_finding(dis(*((0x1100 + 4 * i, t) for i, t in enumerate(code))), 2) is not None) != fails:
+            bad.append(name)
     ROW_META.clear()
     ROW_META.update(kept[0])
     globals()["ROW_VECTORS"], globals()["ROW_LAST"] = kept[1], kept[2]
@@ -778,17 +830,44 @@ def main():
             why = spill_finding(notes, kernel)
             print("%s %s %s %s" % ("FAIL" if why else "PASS", t, kernel, why or "no scratch and no spill"))
             fails += why is not None
+    quads = {}
+    steps_held = {}
     for name in MIX_BUNDLES:
         mb = os.path.join(gen, name)
         if not os.path.exists(mb):
             print("SKIP %s: not built" % name)
             continue
         listed = subprocess.run([tool("clang-offload-bundler"), "--list", "--type=o", "--input=" + mb], capture_output=True, text=True, check=True).stdout
-        for t in [t for t in MIX_TARGETS if "hipv4-amdgcn-amd-amdhsa--" + t in listed.split()]:
+        for t in [t for t in TARGETS if "hipv4-amdgcn-amd-amdhsa--" + t in listed.split()]:
             co = os.path.join(tmp.name, name + "." + t + ".co")
             subprocess.run([tool("clang-offload-bundler"), "--unbundle", "--type=o", "--input=" + mb, "--targets=hipv4-amdgcn-amd-amdhsa--" + t, "--output=" + co], check=True)
             sym = subprocess.run([tool("llvm-readelf"), "-s", co], capture_output=True, text=True, check=True).stdout
             notes = subprocess.run([tool("llvm-readelf"), "--notes", co], capture_output=True, text=True, check=True).stdout
+            funcs = {f[-1] for f in (l.split() for l in sym.splitlines()) if len(f) >= 8 and f[3] == "FUNC"}
+            routed = sorted(k for k in funcs if QUAD.match(k))
+            dense = [k for k in QUAD_DENSE if k in funcs] if t == QUAD_DENSE_TARGET else []
+            # One disassembly of the module, split at each symbol's label.
+            parts = re.split(r"^[0-9a-f]+ <(\S+)>:$", subprocess.run([tool("llvm-objdump"), "-d", co], capture_output=True, text=True, check=True).stdout, flags=re.M)
+            bodies = dict(zip(parts[1::2], parts[2::2]))
+            bad = 0
+            for kernel in routed + dense:
+                quads[(kernel, t)] = quads.get((kernel, t), 0) + 1
+                why = quad_finding(bodies.get(kernel, ""), QUAD_ROWS[QUAD.match(kernel).group(1)] if QUAD.match(kernel) else 4)
+                if why:
+                    print("FAIL %s %s %s %s" % (name, t, kernel, why))
+                bad += why is not None
+            print("%s %s %s %d routed and %d dense tiles, %d without a 16-byte output store a row of the thread beside the scalar ones" % ("FAIL" if bad or not routed else "PASS", name, t, len(routed), len(dense), bad))
+            fails += bad + (not routed)
+            steps = sorted({(f[-1], f[1], f[2]) for f in (l.split() for l in sym.splitlines()) if len(f) >= 8 and f[3] == "FUNC" and STEP.match(f[-1])})
+            if steps:
+                steps_held[t] = steps_held.get(t, set()) | {k for k, _, _ in steps}
+                dis = subprocess.run([tool("llvm-objdump"), "-d", co], capture_output=True, text=True, check=True).stdout
+                bad = [(k, why) for k, why in ((k, step_finding(dis, k, int(a, 16), int(n, 0))) for k, a, n in steps) if why]
+                why = "%d wrong, first %s: %s" % (len(bad), bad[0][0], bad[0][1]) if bad else "code prefetch to the kernel's end"
+                print("%s %s %s %d llmx_moe_step up and down builds: %s" % ("FAIL" if bad else "PASS", name, t, len(steps), why))
+                fails += len(bad) > 0
+            if t not in MIX_TARGETS:
+                continue
             for mix in MIXES:
                 found = sorted({(f[1], f[2]) for f in (l.split() for l in sym.splitlines()) if len(f) >= 8 and f[3] == "FUNC" and f[-1] == mix})
                 if len(found) != 1:
@@ -801,6 +880,16 @@ def main():
                 held = "no scratch and no vector spill" if lanes else "no scratch and no spill"
                 print("%s %s %s %s %s" % ("FAIL" if why else "PASS", name, t, mix, why or "code prefetch to the kernel's end, " + held))
                 fails += why is not None
+    # Each held routed tile is built for every target the int16 modules hold, and each dense one for its target.
+    for kernel in QUAD_HELD + QUAD_DENSE:
+        for t in [t for t in built if kernel in QUAD_HELD or t == QUAD_DENSE_TARGET]:
+            if not quads.get((kernel, t)) and any(os.path.exists(os.path.join(gen, n)) for n in MIX_BUNDLES):
+                print("FAIL %s %s: in no int16 module" % (t, kernel))
+                fails += 1
+    missing = [k for k in STEP_GATE if k not in steps_held.get(STEP_TARGET, set())] if STEP_TARGET in built else []
+    if missing:
+        print("FAIL %s: no step module holds %s" % (STEP_TARGET, ", ".join(missing)))
+        fails += 1
     return 1 if fails else 0
 
 
