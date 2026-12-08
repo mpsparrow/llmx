@@ -145,6 +145,13 @@ DM 5 124-130. Served (llmxbench, sampled) code 137-145 -> 144-152, 12.7k-prompt 
 Served draft-max 3 / 4 / 5 are level: in every pair of back-to-back servers the second measured ~5% faster (prose 113 vs 119,
 pp 1377 vs 1387) whichever depth it ran, in both orders, so a served A/B must alternate the order. Production keeps draft-max 3.
 
+Upstream main land-20261207b/c merged on branch `merge-test-1207` (build78: host-cache pinned rings, 16-byte prompt-tile
+stores, upstream's MoE step code prefetch in place of ours): decode ppl 5.60519, prompt ppl 4096x2 4.73829 (= build76),
+drafting identity DM 3. No gain here (`vm/quick.sh`): pp512 1668 vs 1662, tg128 fast mode 121.4 vs 122.0, served prose / code
+level, 12.7k-prompt output 128-129 vs 138-140 (two runs each, order alternated). LLMX_FUSED_STEP=1 on build78: 120.7, level.
+`power_dpm_force_performance_level=high` holds mclk at 1000 MHz but fclk still sits at 1080 (of 1278), and tg128 is still
+bimodal (112 / 121) with it: the slow mode is fclk, which `high` does not pin.
+
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 
 | phase ends at (us from the first block's start) | median | last block |
