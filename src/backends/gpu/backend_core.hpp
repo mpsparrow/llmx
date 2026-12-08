@@ -5860,15 +5860,6 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
                             (nrows + kRowsIn) * nin * 4 <= limit && (nout + kRowsOut) * nin * es <= limit;
         launch_writing({{y, size_mul(nout, nrows)}}, staged ? kinds.staged : kinds.rows, (unsigned)((nout + kRowsOut - 1) / kRowsOut), (unsigned)((nrows + kRowsIn - 1) / kRowsIn), args);
     }
-    // A blocked exact product's launch: the type's staged build where it is loaded, the width is kStagedWidth, the rows are 16-byte aligned and every byte offset fits 31 bits, else exact_rows; both give the same bits.
-    void rows_launch(const TypeKernels& kinds, const WeightView& weight, const uint8_t* w, const float* x, float* y, unsigned long long nin, unsigned long long nout, unsigned long long nrows, int add) {
-        Args args(w, x, y, nin, nout, nrows, add);
-        put_scales(args, kinds, weight);
-        const unsigned long long es = kinds.type == quant::GGML_TYPE_F32 ? 4 : 2, limit = 0x7fffffffull;
-        const bool staged = kinds.staged != kKernels && kernels_[kinds.staged] && nin == kStagedWidth && ((uintptr_t)w | (uintptr_t)x) % 16 == 0 &&
-                            (nrows + kRowsIn) * nin * 4 <= limit && (nout + kRowsOut) * nin * es <= limit;
-        launch_writing({{y, size_mul(nout, nrows)}}, staged ? kinds.staged : kinds.rows, (unsigned)((nout + kRowsOut - 1) / kRowsOut), (unsigned)((nrows + kRowsIn - 1) / kRowsIn), args);
-    }
     // Whether rows of an exact product take the type's column builds: from two up to the profile's exact_cols_upto, past which a call, a prompt's among them, takes the 8-by-8 row block; both give the same bits.
     // A row's units stay below 2^31, which the builds count in 32 bits (kernels/f32.gpu, exact_cols).
     bool on_columns(const TypeKernels& kinds, size_t rows, size_t nin) const { return kinds.cols != kKernels && dev_.profile.exact_on_columns(rows) && nin < (size_t(1) << 31); }
