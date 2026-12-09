@@ -369,6 +369,7 @@ public:
     // The record layout a load repacked this buffer's one matrix into in place (docs/src/backends-gpu.md, Q4_K repack), 0 for the file's rows, and the matrix's shape.
     uint8_t layout = 0;
     size_t layout_rows = 0, layout_nin = 0;
+    uint32_t layout_type = 0;   // mi50-qwen4: the matrix's storage type, which lv4's pack and kernels read
     // Takes another buffer's memory for this one's, so a repack swaps its records in and the dropped buffer frees the file's rows behind the pack.
     void swap_memory(GpuBuffer<Api>& o) {
         std::swap(p_, o.p_);
@@ -692,7 +693,7 @@ public:
             const typename Api::Error found = Api::module_function(&kernels_[k], k == kAttentionTile256Gfx906 ? tile_module_ : k == kQ4KTile8Gfx906 || k == kQ4KTTile8Gfx906 ? set_module_ : m, kKernelNames[k]);
             // BF16's tensor-core tiles and columns are in the modules of targets that have the instructions alone (GPU_FLOAT_MMA in kernels/port.h): CUDA from sm_80, never HIP.
             // The shared gated row, the one-row delta step, the staged rows, the f16 cache's prompt tiles and the Q4_K repacks are in the wave64 code objects alone (kernels/f32.gpu, llmx_attention_tile_h).
-            if (found != Api::kSuccess && ((k >= kBF16Tile && k <= kTwinBF16) || k == kAttentionTileHalves || k == kAttentionTile256Halves || k == kAttentionGatedShared256 || k == kDeltaStepRow || k == kRowsStagedF32 || k == kRowsStagedBF16 || k == kMoeStepDown1Q4K || k == kMoeStepDown1Q6K || k == kMoeStepDownQ8P16 || k == kMoeStepUpQ8N || k == kKvIndexSelect1k || k == kMapIds || k == kCopyList || k == kRowsQ4KTile8 || k == kPackQ4KTile8 || k == kTileQ4KT8 || k == kRowsQ4KT8x2 || k == kRowsQ4KT8x4 || k == kRowsQ4KT8x8 || k == kRowsQ4KT8x16 || k == kRowsQ4KT8x1 || (k >= kQ6Head1 && k <= kQ6Head4) || (k >= kMoeFused && k <= kMoeFusedPreLast) || k == kBF16WideTile || (k >= kRbUpQ4K && k <= kRbDownQ6K))) {
+            if (found != Api::kSuccess && ((k >= kBF16Tile && k <= kTwinBF16) || k == kAttentionTileHalves || k == kAttentionTile256Halves || k == kAttentionGatedShared256 || k == kDeltaStepRow || k == kRowsStagedF32 || k == kRowsStagedBF16 || k == kMoeStepDown1Q4K || k == kMoeStepDown1Q6K || k == kMoeStepDownQ8P16 || k == kMoeStepUpQ8N || k == kKvIndexSelect1k || k == kMapIds || k == kCopyList || k == kRowsQ4KTile8 || k == kPackQ4KTile8 || k == kTileQ4KT8 || k == kRowsQ4KT8x2 || k == kRowsQ4KT8x4 || k == kRowsQ4KT8x8 || k == kRowsQ4KT8x16 || k == kRowsQ4KT8x1 || (k >= kQ6Head1 && k <= kQ6Head4) || (k >= kMoeFused && k <= kMoeFusedPreLast) || k == kBF16WideTile || (k >= kRbUpQ4K && k <= kLv4sQ6K))) {
                 kernels_[k] = {};
                 continue;
             }
@@ -795,6 +796,7 @@ public:
     // Each buffer as hipMalloc takes it (alloc_bytes), so a weight's fit counts its pages, a matrix a load repacks at its layout's bytes (repack_matrix).
     size_t resident_bytes(uint32_t type, size_t nin, size_t rows, size_t bytes, bool repack) const override {
         const uint8_t id = repack ? repack_layout(type, nin, rows) : 0;
+        if (id == kLayoutLv4) return allocation_bytes(bytes);
         return id ? alloc_bytes(layout_bytes(id, nin, rows)) : allocation_bytes(bytes);
     }
     // Whether an int8 run repacks a Q4_K matrix into lt8, part of the gfx906 set: whole 8-row tiles of whole 1024-value spans, on a device whose set loaded and whose code objects hold the pack and every lt8 build.
@@ -806,16 +808,32 @@ public:
     }
     // The record layouts a repack writes, by the id a buffer records: bytes a row's 256-value superblock, the rows its records group and the name errors give; 0 is the file's Q4_K rows.
     // A further layout adds its id here, its choice in repack_layout, its pack kernel in repack_matrix and its builds' check in rows_launch and tile.
-    static constexpr uint8_t kLayoutLt8 = 1;
+    static constexpr uint8_t kLayoutLt8 = 1, kLayoutLv4 = 2;
     static size_t layout_record(uint8_t id) { return id == kLayoutLt8 ? 148 : 144; }
     static size_t layout_rows_group(uint8_t id) { return id == kLayoutLt8 ? 8 : 1; }
-    static const char* layout_name(uint8_t id) { return id == kLayoutLt8 ? "lt8" : "file rows"; }
+    static const char* layout_name(uint8_t id) { return id == kLayoutLt8 ? "lt8" : id == kLayoutLv4 ? "lv4" : "file rows"; }
     static size_t layout_bytes(uint8_t id, size_t nin, size_t rows) {
         const size_t g = layout_rows_group(id);
         return size_mul((rows + g - 1) / g * g, nin / 256 * layout_record(id));
     }
     // The layout a load repacks a marked matrix into, 0 where it keeps the file's rows.
-    uint8_t repack_layout(uint32_t type, size_t nin, size_t rows) const { return tiles_q4k(type, nin, rows) ? kLayoutLt8 : 0; }
+    uint8_t repack_layout(uint32_t type, size_t nin, size_t rows) const {
+        if (lv4_on_ && (type == quant::GGML_TYPE_Q4_K || type == quant::GGML_TYPE_Q5_K || type == quant::GGML_TYPE_Q6_K)) return lv4_holds(type, nin, rows) ? kLayoutLv4 : 0;
+        return tiles_q4k(type, nin, rows) ? kLayoutLt8 : 0;
+    }
+    // mi50-qwen4: whether an int8 run repacks a K-quant expert stack into lv4 (kernels/mi50_rbmoe.h), LLMX_LV4: Q4_K / Q5_K rows of
+    // 2048 (gate, up) or Q5_K / Q6_K rows of 512 (down), whole 64-row groups, with the pack, the step's and the prompt's builds loaded.
+    bool lv4_holds(uint32_t type, size_t nin, size_t rows) const {
+        if (generic_ || !set_module_ || run_dtype_ != Dtype::int8 || !rows || rows % 64) return false;
+        const bool wide = nin == 2048 && (type == quant::GGML_TYPE_Q4_K || type == quant::GGML_TYPE_Q5_K);
+        const bool narrow = nin == 512 && (type == quant::GGML_TYPE_Q5_K || type == quant::GGML_TYPE_Q6_K);
+        if (!wide && !narrow) return false;
+        for (int k = kRbvUpQ4K; k <= kLv4sQ6K; ++k)
+            if (!kernels_[k]) return false;
+        return true;
+    }
+    static unsigned lv4_words(uint32_t type) { return type == quant::GGML_TYPE_Q4_K ? 36 : type == quant::GGML_TYPE_Q5_K ? 44 : 105; }
+    static size_t lv4_values(uint32_t type) { return type == quant::GGML_TYPE_Q6_K ? 512 : 256; }
 private:
     Dtype run_dtype_ = Dtype::f16;   // set_run_dtype's, which tiles_q4k reads
     bool copies_ = true;
@@ -827,9 +845,14 @@ public:
         if (!id) return false;
         GpuBuffer<Api>& b = const_cast<GpuBuffer<Api>&>(as_gpu<Api>(*weight.data.buffer));
         const uint8_t had = b.layout ? b.layout : b.pending;
+        // mi50-qwen4: an expert stack's buffer holds its experts' rows one after another, `rows` an expert's
+        if (id == kLayoutLv4) {
+            const size_t one = quant::row_bytes(weight.type, nin, rows);
+            if (one && b.size() % one == 0) rows *= b.size() / one;
+        }
         if (had) return had == id && b.layout_rows == rows && b.layout_nin == nin && !weight.data.offset;
         if (b.host_ptr() || weight.data.offset || b.size() != quant::row_bytes(weight.type, nin, rows)) return false;
-        b.pending = id, b.layout_rows = rows, b.layout_nin = nin;
+        b.pending = id, b.layout_rows = rows, b.layout_nin = nin, b.layout_type = weight.type;
         return b.tracks || pack_matrix(b);
     }
     // The pack of a marked matrix's whole file rows on the same stream as their upload: the records go to fresh memory and take the buffer's place, the file's rows freed behind the pack.
@@ -839,12 +862,20 @@ public:
         b.pending = 0;
         BufferPtr fresh;
         try {
-            fresh = alloc(layout_bytes(id, nin, rows), Memory::device);
+            fresh = alloc(id == kLayoutLv4 ? b.size() : layout_bytes(id, nin, rows), Memory::device);
         } catch (const DeviceOutOfMemory&) {
-            std::fprintf(stderr, "%s%zu x %zu Q4_K matrix keeps the file's rows: no memory for its repack\n", std::string(Api::prefix).c_str(), rows, nin);
+            std::fprintf(stderr, "%s%zu x %zu %s matrix keeps the file's rows: no memory for its repack\n", std::string(Api::prefix).c_str(), rows, nin, id == kLayoutLv4 ? "expert" : "Q4_K");
             return false;
         }
         GpuBuffer<Api>& f = const_cast<GpuBuffer<Api>&>(as_gpu<Api>(*fresh));
+        if (id == kLayoutLv4) {
+            const unsigned long long n = rows;
+            const unsigned units = (unsigned)(nin / lv4_values(b.layout_type)), w = lv4_words(b.layout_type);
+            launch(kPackLv4, (unsigned)((n * units + 255) / 256), 1, Args((const unsigned*)b.data(), (unsigned*)f.data(), n, units, w), 1, 256);
+            b.swap_memory(f);
+            b.layout = id;
+            return true;
+        }
         // Every pack takes (file rows, records, rows, superblocks a row), a thread for each row superblock.
         const unsigned long long n = rows, kblocks = nin / 256;
         const Kernel pack = kPackQ4KTile8;
@@ -4882,6 +4913,57 @@ public:
             const bool j4 = rows == 1 && ne == 256 && m.router.weight.type == quant::GGML_TYPE_F32 && s.row_gate.weight.type == quant::GGML_TYPE_F32 && kernels_[kMoeStepRouteJ4];
             launch_step(j4 ? kMoeStepRouteJ4 : step_route_kernel(m.router.weight.type, s.row_gate.weight.type), (unsigned)(ne / 4 + 1), 1, Args(r));
         }
+        // mi50-qwen4: lv4 stacks (kernels/mi50_rbmoe.h upv / downv): Q4_K / Q5_K gate and up, Q5_K / Q6_K down of 512, h 2048, a Q8_0 shared expert.
+        if (lv4_stacks(m)) {
+            const bool sq8 = s.gate.weight.type == quant::GGML_TYPE_Q8_0 && s.up.weight.type == quant::GGML_TYPE_Q8_0 && s.down.type == quant::GGML_TYPE_Q8_0;
+            if (!int8 || !sq8 || nin != 2048 || ff != 512 || k > 8 || m.gate.first || m.gate.pitch || m.up.first || m.up.pitch || m.gate.weight.type != m.up.weight.type)
+                throw std::runtime_error(Api::prefix + "an lv4 step outside the shapes its builds take");
+            struct LvUp {
+                const unsigned char *wg, *wu;
+                unsigned long long mat;
+                const unsigned char *sg, *su;
+                const unsigned* ids;
+                const signed char* hq;
+                const float* hd;
+                float* act;
+                signed char* aq;
+                float* ad;
+                float* sact;
+                signed char* sq;
+                float* sd;
+                const float* rg;
+                unsigned rows, k, n_expert, pad;
+            };
+            struct LvDown {
+                const unsigned char* wd;
+                unsigned long long mat;
+                const unsigned char* sw;
+                const unsigned* ids;
+                const float* weights;
+                const signed char* aq;
+                const float* ad;
+                const signed char* sq;
+                const float* sd;
+                const float* y0;
+                unsigned long long y0s;
+                float* y;
+                unsigned rows, k, n_expert, nin;
+            };
+            const LvUp lu{lv4_bytes(m.gate.weight.data), lv4_bytes(m.up.weight.data), quant::row_bytes(gt, nin, ff), bytes(s.gate.weight.data), bytes(s.up.weight.data), ids,
+                          (const signed char*)hq, hd, act, (signed char*)aq, ad, f32(s.act), (signed char*)sq, sd, f32(s.row_gate.out), (unsigned)rows, (unsigned)k, (unsigned)ne, 0u};
+            launch_step(gt == quant::GGML_TYPE_Q4_K ? kRbvUpQ4K : kRbvUpQ5K, (unsigned)(ff / 64), (unsigned)(entries + rows), Args(lu), 512);
+            keep_twin({act, entries * ff, int8, am, act_slot});
+            const float* y0 = m.zero ? (const float*)as_gpu<Api>(*m.zero).data() : f32(y);
+            const LvDown ld{lv4_bytes(m.down.data), quant::row_bytes(m.down.type, ff, nin), bytes(s.down.data), ids, f32(m.weights), (const signed char*)aq, ad,
+                            (const signed char*)sq, sd, y0, (unsigned long long)(m.zero ? 0 : nin), f32(y), (unsigned)rows, (unsigned)k, (unsigned)ne, (unsigned)nin};
+            launch_step(m.down.type == quant::GGML_TYPE_Q6_K ? kRbvDownQ6K : kRbvDownQ5K, (unsigned)(nin / 64), (unsigned)rows, Args(ld), 320);
+            record_matrix_path(MatrixPath::block_int8);
+            const std::pair<const float*, size_t> lw[] = {{f32(m.router.out), rows * ne}, {f32(s.row_gate.out), rows}, {(const float*)ids, entries}, {f32(m.weights), entries},
+                                                          {f32(m.gate.out), entries * ff}, {f32(m.up.out), entries * ff}, {f32(s.gate.out), rows * ff}, {f32(s.up.out), rows * ff},
+                                                          {f32(s.act), rows * ff}, {f32(y), rows * nin}};
+            for (const auto& [p, n] : lw) forget_written(p, n);
+            return;
+        }
         const TypeKernels& gk = *type_kernels(gt);
         const Projection gu[2] = {m.gate, m.up};
         // The shared expert's rows of h take the first block rows, so the routed entries start rows block rows on.
@@ -5039,7 +5121,9 @@ public:
         if (!int8 || dev_.caps.subgroup_size != 64 || !m.shared || !m.shared->row_gate.weight.data.buffer) return false;
         const MoeShared& s = *m.shared;
         // A repacked matrix takes the base's products, which read its layout (proj_of).
-        if (!file_rows({m.router.weight.data, s.row_gate.weight.data, m.gate.weight.data, m.up.weight.data, m.down.data, s.gate.weight.data, s.up.weight.data, s.down.data})) return false;
+        // mi50-qwen4: lv4 expert stacks take the step's rbv builds (moe_step), which read that layout.
+        if (!file_rows({m.router.weight.data, s.row_gate.weight.data, s.gate.weight.data, s.up.weight.data, s.down.data})) return false;
+        if (!file_rows({m.gate.weight.data, m.up.weight.data, m.down.data}) && !lv4_stacks(m)) return false;
         const size_t ff = m.gate.rows;
         const uint32_t gt = m.gate.weight.type, dt = m.down.type;
         if (m.rule.score != RouteRule::Score::softmax || m.rule.bias.buffer || m.rule.scale != 1.0f || m.glu.limit != 0.0f || m.glu.form != GluForm::silu || s.glu.form != GluForm::silu) return false;
@@ -5130,7 +5214,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
                   kRowsQ1016x1, kRowsQ1016x2, kRowsQ1016x4, kRowsQ1016x8, kRowsQ1016x16, kRowsQ108x1, kRowsQ108x2, kRowsQ108x4, kRowsQ108x8, kRowsQ108x16, kTileQ1016, kTileQ108, kRoutedQ1016, kRoutedQ108, kGroupedQ1016x2, kGroupedQ1016x4, kGroupedQ1016x8, kGroupedQ108x2, kGroupedQ108x4, kGroupedQ108x8, kRoutedTileQ1016, kRoutedTileQ108, kRoutedNarrowQ1016, kRoutedStream16Q108, kRoutedStreamQ108, kRoutedMidQ1016, kRoutedMidQ108,
                   kRowsQ2016x1, kRowsQ2016x2, kRowsQ2016x4, kRowsQ2016x8, kRowsQ2016x16, kRowsQ208x1, kRowsQ208x2, kRowsQ208x4, kRowsQ208x8, kRowsQ208x16, kTileQ2016, kTileQ208, kRoutedQ2016, kRoutedQ208, kGroupedQ2016x2, kGroupedQ2016x4, kGroupedQ2016x8, kGroupedQ208x2, kGroupedQ208x4, kGroupedQ208x8, kRoutedTileQ2016, kRoutedTileQ208, kRoutedNarrowQ2016, kRoutedStream16Q208, kRoutedStreamQ208, kRoutedMidQ2016, kRoutedMidQ208,
                   kRowsNVFP416x1, kRowsNVFP416x2, kRowsNVFP416x4, kRowsNVFP416x8, kRowsNVFP416x16, kRowsNVFP48x1, kRowsNVFP48x2, kRowsNVFP48x4, kRowsNVFP48x8, kRowsNVFP48x16, kTileNVFP416, kTileNVFP48, kRoutedNVFP416, kRoutedNVFP48, kGroupedNVFP416x2, kGroupedNVFP416x4, kGroupedNVFP416x8, kGroupedNVFP48x2, kGroupedNVFP48x4, kGroupedNVFP48x8, kRoutedTileNVFP416, kRoutedTileNVFP48, kRoutedNarrowNVFP416, kRoutedStream16NVFP48, kRoutedStreamNVFP48, kRoutedMidNVFP416, kRoutedMidNVFP48,
-                  kQuarterQ5016x1, kQuarterQ5016x2, kQuarterQ5016x4, kQuarterQ5016x8, kQuarterQ5016x16, kQuarterRoutedQ5016, kQuarterGroupedQ5016x2, kQuarterGroupedQ5016x4, kQuarterGroupedQ5016x8, kQuarterQ4016x1, kQuarterQ4016x2, kQuarterQ4016x4, kQuarterQ4016x8, kQuarterQ4016x16, kQuarterRoutedQ4016, kQuarterGroupedQ4016x2, kQuarterGroupedQ4016x4, kQuarterGroupedQ4016x8, kQuarterQ4116x1, kQuarterQ4116x2, kQuarterQ4116x4, kQuarterQ4116x8, kQuarterQ4116x16, kQuarterRoutedQ4116, kQuarterGroupedQ4116x2, kQuarterGroupedQ4116x4, kQuarterGroupedQ4116x8, kQuarterQ5116x1, kQuarterQ5116x2, kQuarterQ5116x4, kQuarterQ5116x8, kQuarterQ5116x16, kQuarterRoutedQ5116, kQuarterGroupedQ5116x2, kQuarterGroupedQ5116x4, kQuarterGroupedQ5116x8, kHcMix, kHcMix8, kHcMixQ4K, kHcMix8Q4K, kHcMixQ4K16, kHcMix8Q4K16, kHcJoinQ4K, kHcJoinQ4K16, kHcEntry, kHcEntry8, kHcMixQ8, kHcJoinQ8, kHcMixQ8C, kMoeStepUpQ4K, kMoeStepUpQ4KW, kMoeStepUpQ5K, kMoeStepUpQ5KW, kMoeStepUpQ6K, kMoeStepUpQ6KW, kMoeStepUpQ40, kMoeStepUpQ40W, kMoeStepUpQ41, kMoeStepUpQ41W, kMoeStepUpQ50, kMoeStepUpQ50W, kMoeStepUpQ51, kMoeStepUpQ51W, kMoeStepUpQ8, kMoeStepUpQ8W, kMoeStepDownQ8, kMoeStepDownQ4K, kMoeStepDownQ5K, kMoeStepDownQ6K, kMoeStepDownQ40, kMoeStepDownQ41, kMoeStepDownQ50, kMoeStepDownQ51, kMoeStepUpQ4KC2, kMoeStepUpQ4KWC2, kMoeStepUpQ5KC2, kMoeStepUpQ5KWC2, kMoeStepUpQ6KC2, kMoeStepUpQ6KWC2, kMoeStepUpQ40C2, kMoeStepUpQ40WC2, kMoeStepUpQ41C2, kMoeStepUpQ41WC2, kMoeStepUpQ50C2, kMoeStepUpQ50WC2, kMoeStepUpQ51C2, kMoeStepUpQ51WC2, kMoeStepUpQ4KC4, kMoeStepUpQ4KWC4, kMoeStepUpQ5KC4, kMoeStepUpQ5KWC4, kMoeStepUpQ6KC4, kMoeStepUpQ6KWC4, kMoeStepUpQ40C4, kMoeStepUpQ40WC4, kMoeStepUpQ41C4, kMoeStepUpQ41WC4, kMoeStepUpQ50C4, kMoeStepUpQ50WC4, kMoeStepUpQ51C4, kMoeStepUpQ51WC4, kMoeStepDownQ4KC2, kMoeStepDownQ5KC2, kMoeStepDownQ6KC2, kMoeStepDownQ40C2, kMoeStepDownQ41C2, kMoeStepDownQ50C2, kMoeStepDownQ51C2, kMoeStepDownQ4KC4, kMoeStepDownQ5KC4, kMoeStepDownQ6KC4, kMoeStepDownQ40C4, kMoeStepDownQ41C4, kMoeStepDownQ50C4, kMoeStepDownQ51C4, kMoeStepUpQ4K16, kMoeStepUpQ4K16W, kMoeStepUpQ5K16, kMoeStepUpQ5K16W, kMoeStepUpQ6K16, kMoeStepUpQ6K16W, kMoeStepDownQ4K16, kMoeStepDownQ5K16, kMoeStepDownQ6K16, kMoeStepUpQ4K16C2, kMoeStepUpQ4K16WC2, kMoeStepUpQ5K16C2, kMoeStepUpQ5K16WC2, kMoeStepUpQ6K16C2, kMoeStepUpQ6K16WC2, kMoeStepUpQ4K16C4, kMoeStepUpQ4K16WC4, kMoeStepUpQ5K16C4, kMoeStepUpQ5K16WC4, kMoeStepUpQ6K16C4, kMoeStepUpQ6K16WC4, kMoeStepDownQ4K16C2, kMoeStepDownQ5K16C2, kMoeStepDownQ6K16C2, kMoeStepDownQ4K16C4, kMoeStepDownQ5K16C4, kMoeStepDownQ6K16C4, kF16Tile, kF8Tile, kF32Tile, kTallQ4K8, kTallQ5K8, kTallQ6K8, kSquareQ4K8, kSquareQ5K8, kSquareQ6K8, kRows16x1Walk3, kRows16x1Walk5, kRouted16Walk3, kRouted16Walk5, kRouted16Walk3Add, kRouted16Walk5Add, kRows16x1Pair, kRows16x1Walk3Pair, kRows16x1Walk5Pair, kRows16x1Conv, kRows8x1Conv, kRouted16Walk3AddConv, kRouted16Walk5AddConv, kRows16x1Walk2, kRouted16Walk2, kRouted16Walk2Add, kRows16x1Walk2Pair, kRouted16Walk2AddConv, kRouted16Walk3Glu, kRouted16Walk5Glu, kF32TileMix, kBF16Tile, kBF16TileBF16, kBF16Cols1, kBF16Cols1Half, kBF16Cols2, kBF16Cols4, kBF16Cols2Wide, kBF16Cols4Wide, kTwinBF16, kRoutedHalf8WalkAdd, kRoutedHalf8WalkAddConv, kRoutedHalf8Walk3Glu, kRows16x1Walk1, kRows16x1Single, kMoeStepDown1Q4K, kMoeStepDown1Q6K, kMoeStepDownQ8P16, kMoeStepUpQ8N, kRowsQ4KTile8, kPackQ4KTile8, kTileQ4KT8, kRowsQ4KT8x2, kRowsQ4KT8x4, kRowsQ4KT8x8, kRowsQ4KT8x16, kRowsQ4KT8x1, kHcxEntry, kHcxEntry4, kQ6Head1, kQ6Head2, kQ6Head4, kMoeFused, kMoeFusedLast = kMoeFused + 15, kMoeFusedPre, kMoeFusedPreLast = kMoeFusedPre + 7, kBF16WideTile, kRbUpQ4K, kRbUpQ5K, kRbDownQ5K, kRbDownQ6K, kKernels };
+                  kQuarterQ5016x1, kQuarterQ5016x2, kQuarterQ5016x4, kQuarterQ5016x8, kQuarterQ5016x16, kQuarterRoutedQ5016, kQuarterGroupedQ5016x2, kQuarterGroupedQ5016x4, kQuarterGroupedQ5016x8, kQuarterQ4016x1, kQuarterQ4016x2, kQuarterQ4016x4, kQuarterQ4016x8, kQuarterQ4016x16, kQuarterRoutedQ4016, kQuarterGroupedQ4016x2, kQuarterGroupedQ4016x4, kQuarterGroupedQ4016x8, kQuarterQ4116x1, kQuarterQ4116x2, kQuarterQ4116x4, kQuarterQ4116x8, kQuarterQ4116x16, kQuarterRoutedQ4116, kQuarterGroupedQ4116x2, kQuarterGroupedQ4116x4, kQuarterGroupedQ4116x8, kQuarterQ5116x1, kQuarterQ5116x2, kQuarterQ5116x4, kQuarterQ5116x8, kQuarterQ5116x16, kQuarterRoutedQ5116, kQuarterGroupedQ5116x2, kQuarterGroupedQ5116x4, kQuarterGroupedQ5116x8, kHcMix, kHcMix8, kHcMixQ4K, kHcMix8Q4K, kHcMixQ4K16, kHcMix8Q4K16, kHcJoinQ4K, kHcJoinQ4K16, kHcEntry, kHcEntry8, kHcMixQ8, kHcJoinQ8, kHcMixQ8C, kMoeStepUpQ4K, kMoeStepUpQ4KW, kMoeStepUpQ5K, kMoeStepUpQ5KW, kMoeStepUpQ6K, kMoeStepUpQ6KW, kMoeStepUpQ40, kMoeStepUpQ40W, kMoeStepUpQ41, kMoeStepUpQ41W, kMoeStepUpQ50, kMoeStepUpQ50W, kMoeStepUpQ51, kMoeStepUpQ51W, kMoeStepUpQ8, kMoeStepUpQ8W, kMoeStepDownQ8, kMoeStepDownQ4K, kMoeStepDownQ5K, kMoeStepDownQ6K, kMoeStepDownQ40, kMoeStepDownQ41, kMoeStepDownQ50, kMoeStepDownQ51, kMoeStepUpQ4KC2, kMoeStepUpQ4KWC2, kMoeStepUpQ5KC2, kMoeStepUpQ5KWC2, kMoeStepUpQ6KC2, kMoeStepUpQ6KWC2, kMoeStepUpQ40C2, kMoeStepUpQ40WC2, kMoeStepUpQ41C2, kMoeStepUpQ41WC2, kMoeStepUpQ50C2, kMoeStepUpQ50WC2, kMoeStepUpQ51C2, kMoeStepUpQ51WC2, kMoeStepUpQ4KC4, kMoeStepUpQ4KWC4, kMoeStepUpQ5KC4, kMoeStepUpQ5KWC4, kMoeStepUpQ6KC4, kMoeStepUpQ6KWC4, kMoeStepUpQ40C4, kMoeStepUpQ40WC4, kMoeStepUpQ41C4, kMoeStepUpQ41WC4, kMoeStepUpQ50C4, kMoeStepUpQ50WC4, kMoeStepUpQ51C4, kMoeStepUpQ51WC4, kMoeStepDownQ4KC2, kMoeStepDownQ5KC2, kMoeStepDownQ6KC2, kMoeStepDownQ40C2, kMoeStepDownQ41C2, kMoeStepDownQ50C2, kMoeStepDownQ51C2, kMoeStepDownQ4KC4, kMoeStepDownQ5KC4, kMoeStepDownQ6KC4, kMoeStepDownQ40C4, kMoeStepDownQ41C4, kMoeStepDownQ50C4, kMoeStepDownQ51C4, kMoeStepUpQ4K16, kMoeStepUpQ4K16W, kMoeStepUpQ5K16, kMoeStepUpQ5K16W, kMoeStepUpQ6K16, kMoeStepUpQ6K16W, kMoeStepDownQ4K16, kMoeStepDownQ5K16, kMoeStepDownQ6K16, kMoeStepUpQ4K16C2, kMoeStepUpQ4K16WC2, kMoeStepUpQ5K16C2, kMoeStepUpQ5K16WC2, kMoeStepUpQ6K16C2, kMoeStepUpQ6K16WC2, kMoeStepUpQ4K16C4, kMoeStepUpQ4K16WC4, kMoeStepUpQ5K16C4, kMoeStepUpQ5K16WC4, kMoeStepUpQ6K16C4, kMoeStepUpQ6K16WC4, kMoeStepDownQ4K16C2, kMoeStepDownQ5K16C2, kMoeStepDownQ6K16C2, kMoeStepDownQ4K16C4, kMoeStepDownQ5K16C4, kMoeStepDownQ6K16C4, kF16Tile, kF8Tile, kF32Tile, kTallQ4K8, kTallQ5K8, kTallQ6K8, kSquareQ4K8, kSquareQ5K8, kSquareQ6K8, kRows16x1Walk3, kRows16x1Walk5, kRouted16Walk3, kRouted16Walk5, kRouted16Walk3Add, kRouted16Walk5Add, kRows16x1Pair, kRows16x1Walk3Pair, kRows16x1Walk5Pair, kRows16x1Conv, kRows8x1Conv, kRouted16Walk3AddConv, kRouted16Walk5AddConv, kRows16x1Walk2, kRouted16Walk2, kRouted16Walk2Add, kRows16x1Walk2Pair, kRouted16Walk2AddConv, kRouted16Walk3Glu, kRouted16Walk5Glu, kF32TileMix, kBF16Tile, kBF16TileBF16, kBF16Cols1, kBF16Cols1Half, kBF16Cols2, kBF16Cols4, kBF16Cols2Wide, kBF16Cols4Wide, kTwinBF16, kRoutedHalf8WalkAdd, kRoutedHalf8WalkAddConv, kRoutedHalf8Walk3Glu, kRows16x1Walk1, kRows16x1Single, kMoeStepDown1Q4K, kMoeStepDown1Q6K, kMoeStepDownQ8P16, kMoeStepUpQ8N, kRowsQ4KTile8, kPackQ4KTile8, kTileQ4KT8, kRowsQ4KT8x2, kRowsQ4KT8x4, kRowsQ4KT8x8, kRowsQ4KT8x16, kRowsQ4KT8x1, kHcxEntry, kHcxEntry4, kQ6Head1, kQ6Head2, kQ6Head4, kMoeFused, kMoeFusedLast = kMoeFused + 15, kMoeFusedPre, kMoeFusedPreLast = kMoeFusedPre + 7, kBF16WideTile, kRbUpQ4K, kRbUpQ5K, kRbDownQ5K, kRbDownQ6K, kRbvUpQ4K, kRbvUpQ5K, kRbvDownQ5K, kRbvDownQ6K, kPackLv4, kLv4gQ4K, kLv4gQ5K, kLv4gQ5K512, kLv4gQ6K512, kLv4tQ4K, kLv4tQ5K, kLv4tQ6K, kLv4mQ4K, kLv4mQ5K, kLv4mQ6K, kLv4nQ4K, kLv4nQ5K, kLv4nQ6K, kLv4sQ4K, kLv4sQ5K, kLv4sQ6K, kKernels };
     static constexpr size_t kHcColumns = 8;   // llmx_hc_mix8's columns, hc_mix<8> in kernels/int16.gpu, which backend-rocm twins holds at 2 to 16 rows
     static_assert(kHcColumns == gpu_shape::kHcQ8Cols, "llmx_hc_mix_q8c holds as many columns as a launch of llmx_hc_mix8");
     // The build for n columns: one column's own, else the one of up to kHcColumns.
@@ -5177,7 +5261,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
                                                            "llmx_q1_0_rows16_1", "llmx_q1_0_rows16_2", "llmx_q1_0_rows16_4", "llmx_q1_0_rows16_8", "llmx_q1_0_rows16_16", "llmx_q1_0_rows8_1", "llmx_q1_0_rows8_2", "llmx_q1_0_rows8_4", "llmx_q1_0_rows8_8", "llmx_q1_0_rows8_16", "llmx_q1_0_tile16", "llmx_q1_0_tile8", "llmx_q1_0_routed16", "llmx_q1_0_routed8", "llmx_q1_0_routed16_g2", "llmx_q1_0_routed16_g4", "llmx_q1_0_routed16_g8", "llmx_q1_0_routed8_g2", "llmx_q1_0_routed8_g4", "llmx_q1_0_routed8_g8", "llmx_q1_0_routed_tile16", "llmx_q1_0_routed_tile8", "llmx_q1_0_routed_narrow16", "llmx_q1_0_routed_stream16_8", "llmx_q1_0_routed_stream8", "llmx_q1_0_routed_mid16", "llmx_q1_0_routed_mid8",
                                                            "llmx_q2_0_rows16_1", "llmx_q2_0_rows16_2", "llmx_q2_0_rows16_4", "llmx_q2_0_rows16_8", "llmx_q2_0_rows16_16", "llmx_q2_0_rows8_1", "llmx_q2_0_rows8_2", "llmx_q2_0_rows8_4", "llmx_q2_0_rows8_8", "llmx_q2_0_rows8_16", "llmx_q2_0_tile16", "llmx_q2_0_tile8", "llmx_q2_0_routed16", "llmx_q2_0_routed8", "llmx_q2_0_routed16_g2", "llmx_q2_0_routed16_g4", "llmx_q2_0_routed16_g8", "llmx_q2_0_routed8_g2", "llmx_q2_0_routed8_g4", "llmx_q2_0_routed8_g8", "llmx_q2_0_routed_tile16", "llmx_q2_0_routed_tile8", "llmx_q2_0_routed_narrow16", "llmx_q2_0_routed_stream16_8", "llmx_q2_0_routed_stream8", "llmx_q2_0_routed_mid16", "llmx_q2_0_routed_mid8",
                                                            "llmx_nvfp4_rows16_1", "llmx_nvfp4_rows16_2", "llmx_nvfp4_rows16_4", "llmx_nvfp4_rows16_8", "llmx_nvfp4_rows16_16", "llmx_nvfp4_rows8_1", "llmx_nvfp4_rows8_2", "llmx_nvfp4_rows8_4", "llmx_nvfp4_rows8_8", "llmx_nvfp4_rows8_16", "llmx_nvfp4_tile16", "llmx_nvfp4_tile8", "llmx_nvfp4_routed16", "llmx_nvfp4_routed8", "llmx_nvfp4_routed16_g2", "llmx_nvfp4_routed16_g4", "llmx_nvfp4_routed16_g8", "llmx_nvfp4_routed8_g2", "llmx_nvfp4_routed8_g4", "llmx_nvfp4_routed8_g8", "llmx_nvfp4_routed_tile16", "llmx_nvfp4_routed_tile8", "llmx_nvfp4_routed_narrow16", "llmx_nvfp4_routed_stream16_8", "llmx_nvfp4_routed_stream8", "llmx_nvfp4_routed_mid16", "llmx_nvfp4_routed_mid8",
-                                                           "llmx_q5_0_quarter_rows16_1", "llmx_q5_0_quarter_rows16_2", "llmx_q5_0_quarter_rows16_4", "llmx_q5_0_quarter_rows16_8", "llmx_q5_0_quarter_rows16_16", "llmx_q5_0_quarter_routed16", "llmx_q5_0_quarter_routed16_g2", "llmx_q5_0_quarter_routed16_g4", "llmx_q5_0_quarter_routed16_g8", "llmx_q4_0_quarter_rows16_1", "llmx_q4_0_quarter_rows16_2", "llmx_q4_0_quarter_rows16_4", "llmx_q4_0_quarter_rows16_8", "llmx_q4_0_quarter_rows16_16", "llmx_q4_0_quarter_routed16", "llmx_q4_0_quarter_routed16_g2", "llmx_q4_0_quarter_routed16_g4", "llmx_q4_0_quarter_routed16_g8", "llmx_q4_1_quarter_rows16_1", "llmx_q4_1_quarter_rows16_2", "llmx_q4_1_quarter_rows16_4", "llmx_q4_1_quarter_rows16_8", "llmx_q4_1_quarter_rows16_16", "llmx_q4_1_quarter_routed16", "llmx_q4_1_quarter_routed16_g2", "llmx_q4_1_quarter_routed16_g4", "llmx_q4_1_quarter_routed16_g8", "llmx_q5_1_quarter_rows16_1", "llmx_q5_1_quarter_rows16_2", "llmx_q5_1_quarter_rows16_4", "llmx_q5_1_quarter_rows16_8", "llmx_q5_1_quarter_rows16_16", "llmx_q5_1_quarter_routed16", "llmx_q5_1_quarter_routed16_g2", "llmx_q5_1_quarter_routed16_g4", "llmx_q5_1_quarter_routed16_g8", "llmx_hc_mix", "llmx_hc_mix8", "llmx_hc_mix_q4_k", "llmx_hc_mix8_q4_k", "llmx_hc_mix_q4_k16", "llmx_hc_mix8_q4_k16", "llmx_hc_join_q4_k", "llmx_hc_join_q4_k16", "llmx_hc_entry", "llmx_hc_entry8", "llmx_hc_mix_q8", "llmx_hc_join_q8", "llmx_hc_mix_q8c", "llmx_moe_step_up_q4_k", "llmx_moe_step_up_q4_k_w", "llmx_moe_step_up_q5_k", "llmx_moe_step_up_q5_k_w", "llmx_moe_step_up_q6_k", "llmx_moe_step_up_q6_k_w", "llmx_moe_step_up_q4_0", "llmx_moe_step_up_q4_0_w", "llmx_moe_step_up_q4_1", "llmx_moe_step_up_q4_1_w", "llmx_moe_step_up_q5_0", "llmx_moe_step_up_q5_0_w", "llmx_moe_step_up_q5_1", "llmx_moe_step_up_q5_1_w", "llmx_moe_step_up_q8_0", "llmx_moe_step_up_q8_0_w", "llmx_moe_step_down_q8_0", "llmx_moe_step_down_q4_k", "llmx_moe_step_down_q5_k", "llmx_moe_step_down_q6_k", "llmx_moe_step_down_q4_0", "llmx_moe_step_down_q4_1", "llmx_moe_step_down_q5_0", "llmx_moe_step_down_q5_1", "llmx_moe_step_up_q4_k_c2", "llmx_moe_step_up_q4_k_c2_w", "llmx_moe_step_up_q5_k_c2", "llmx_moe_step_up_q5_k_c2_w", "llmx_moe_step_up_q6_k_c2", "llmx_moe_step_up_q6_k_c2_w", "llmx_moe_step_up_q4_0_c2", "llmx_moe_step_up_q4_0_c2_w", "llmx_moe_step_up_q4_1_c2", "llmx_moe_step_up_q4_1_c2_w", "llmx_moe_step_up_q5_0_c2", "llmx_moe_step_up_q5_0_c2_w", "llmx_moe_step_up_q5_1_c2", "llmx_moe_step_up_q5_1_c2_w", "llmx_moe_step_up_q4_k_c4", "llmx_moe_step_up_q4_k_c4_w", "llmx_moe_step_up_q5_k_c4", "llmx_moe_step_up_q5_k_c4_w", "llmx_moe_step_up_q6_k_c4", "llmx_moe_step_up_q6_k_c4_w", "llmx_moe_step_up_q4_0_c4", "llmx_moe_step_up_q4_0_c4_w", "llmx_moe_step_up_q4_1_c4", "llmx_moe_step_up_q4_1_c4_w", "llmx_moe_step_up_q5_0_c4", "llmx_moe_step_up_q5_0_c4_w", "llmx_moe_step_up_q5_1_c4", "llmx_moe_step_up_q5_1_c4_w", "llmx_moe_step_down_q4_k_c2", "llmx_moe_step_down_q5_k_c2", "llmx_moe_step_down_q6_k_c2", "llmx_moe_step_down_q4_0_c2", "llmx_moe_step_down_q4_1_c2", "llmx_moe_step_down_q5_0_c2", "llmx_moe_step_down_q5_1_c2", "llmx_moe_step_down_q4_k_c4", "llmx_moe_step_down_q5_k_c4", "llmx_moe_step_down_q6_k_c4", "llmx_moe_step_down_q4_0_c4", "llmx_moe_step_down_q4_1_c4", "llmx_moe_step_down_q5_0_c4", "llmx_moe_step_down_q5_1_c4", "llmx_moe_step_up_q4_k16", "llmx_moe_step_up_q4_k16_w", "llmx_moe_step_up_q5_k16", "llmx_moe_step_up_q5_k16_w", "llmx_moe_step_up_q6_k16", "llmx_moe_step_up_q6_k16_w", "llmx_moe_step_down_q4_k16", "llmx_moe_step_down_q5_k16", "llmx_moe_step_down_q6_k16", "llmx_moe_step_up_q4_k16_c2", "llmx_moe_step_up_q4_k16_c2_w", "llmx_moe_step_up_q5_k16_c2", "llmx_moe_step_up_q5_k16_c2_w", "llmx_moe_step_up_q6_k16_c2", "llmx_moe_step_up_q6_k16_c2_w", "llmx_moe_step_up_q4_k16_c4", "llmx_moe_step_up_q4_k16_c4_w", "llmx_moe_step_up_q5_k16_c4", "llmx_moe_step_up_q5_k16_c4_w", "llmx_moe_step_up_q6_k16_c4", "llmx_moe_step_up_q6_k16_c4_w", "llmx_moe_step_down_q4_k16_c2", "llmx_moe_step_down_q5_k16_c2", "llmx_moe_step_down_q6_k16_c2", "llmx_moe_step_down_q4_k16_c4", "llmx_moe_step_down_q5_k16_c4", "llmx_moe_step_down_q6_k16_c4", "llmx_f16_tile", "llmx_f8_e4m3_tile", "llmx_f32_tile", "llmx_q4_k_tile8_tall", "llmx_q5_k_tile8_tall", "llmx_q6_k_tile8_tall", "llmx_q4_k_tile8_square", "llmx_q5_k_tile8_square", "llmx_q6_k_tile8_square", "llmx_q8_0_rows16_1_walk3", "llmx_q8_0_rows16_1_walk5", "llmx_q8_0_routed16_walk3", "llmx_q8_0_routed16_walk5", "llmx_q8_0_routed16_walk3_add", "llmx_q8_0_routed16_walk5_add", "llmx_q8_0_rows16_1_pair", "llmx_q8_0_rows16_1_walk3_pair", "llmx_q8_0_rows16_1_walk5_pair", "llmx_q8_0_rows16_1_conv", "llmx_q8_0_rows8_1_conv", "llmx_q8_0_routed16_walk3_add_conv", "llmx_q8_0_routed16_walk5_add_conv", "llmx_q8_0_rows16_1_walk2", "llmx_q8_0_routed16_walk2", "llmx_q8_0_routed16_walk2_add", "llmx_q8_0_rows16_1_walk2_pair", "llmx_q8_0_routed16_walk2_add_conv", "llmx_q8_0_routed16_walk3_glu", "llmx_q8_0_routed16_walk5_glu", "llmx_f32_tile_mix", "llmx_bf16_tile", "llmx_bf16_tile_bf16", "llmx_bf16_cols1", "llmx_bf16_cols1_half", "llmx_bf16_cols2", "llmx_bf16_cols4", "llmx_bf16_cols2_wide", "llmx_bf16_cols4_wide", "llmx_twin_bf16", "llmx_q8_0_routed_half8_walk_add", "llmx_q8_0_routed_half8_walk_add_conv", "llmx_q8_0_routed_half8_walk3_glu", "llmx_q8_0_rows16_1_walk1", "llmx_q8_0_rows16_1_single", "llmx_moe_step_down1_q4_k", "llmx_moe_step_down1_q6_k", "llmx_moe_step_down_q8_0_p16", "llmx_moe_step_up_q8_0_n", "llmx_q4_k_tile8_rows", "llmx_q4_k_tile8_pack", "llmx_q4_kt_tile8", "llmx_q4_kt_rows8_2", "llmx_q4_kt_rows8_4", "llmx_q4_kt_rows8_8", "llmx_q4_kt_rows8_16", "llmx_q4_kt_rows8_1", "llmx_hcx_entry", "llmx_hcx_entry4", "llmx_q6_k_head1", "llmx_q6_k_head2", "llmx_q6_k_head4", "llmx_moe_step_fused_q4_k_q5_k_1", "llmx_moe_step_fused_q4_k_q5_k_2", "llmx_moe_step_fused_q4_k_q6_k_1", "llmx_moe_step_fused_q4_k_q6_k_2", "llmx_moe_step_fused_q4_k_q5_k_w1", "llmx_moe_step_fused_q4_k_q5_k_w2", "llmx_moe_step_fused_q4_k_q6_k_w1", "llmx_moe_step_fused_q4_k_q6_k_w2", "llmx_moe_step_fused_q5_k_q5_k_1", "llmx_moe_step_fused_q5_k_q5_k_2", "llmx_moe_step_fused_q5_k_q6_k_1", "llmx_moe_step_fused_q5_k_q6_k_2", "llmx_moe_step_fused_q5_k_q5_k_w1", "llmx_moe_step_fused_q5_k_q5_k_w2", "llmx_moe_step_fused_q5_k_q6_k_w1", "llmx_moe_step_fused_q5_k_q6_k_w2", "llmx_moe_step_fused_q4_k_q5_k_p", "llmx_moe_step_fused_q4_k_q6_k_p", "llmx_moe_step_fused_q4_k_q5_k_wp", "llmx_moe_step_fused_q4_k_q6_k_wp", "llmx_moe_step_fused_q5_k_q5_k_p", "llmx_moe_step_fused_q5_k_q6_k_p", "llmx_moe_step_fused_q5_k_q5_k_wp", "llmx_moe_step_fused_q5_k_q6_k_wp", "llmx_bf16_wide_tile", "llmx_rb_up_q4_k", "llmx_rb_up_q5_k", "llmx_rb_down_q5_k", "llmx_rb_down_q6_k"};
+                                                           "llmx_q5_0_quarter_rows16_1", "llmx_q5_0_quarter_rows16_2", "llmx_q5_0_quarter_rows16_4", "llmx_q5_0_quarter_rows16_8", "llmx_q5_0_quarter_rows16_16", "llmx_q5_0_quarter_routed16", "llmx_q5_0_quarter_routed16_g2", "llmx_q5_0_quarter_routed16_g4", "llmx_q5_0_quarter_routed16_g8", "llmx_q4_0_quarter_rows16_1", "llmx_q4_0_quarter_rows16_2", "llmx_q4_0_quarter_rows16_4", "llmx_q4_0_quarter_rows16_8", "llmx_q4_0_quarter_rows16_16", "llmx_q4_0_quarter_routed16", "llmx_q4_0_quarter_routed16_g2", "llmx_q4_0_quarter_routed16_g4", "llmx_q4_0_quarter_routed16_g8", "llmx_q4_1_quarter_rows16_1", "llmx_q4_1_quarter_rows16_2", "llmx_q4_1_quarter_rows16_4", "llmx_q4_1_quarter_rows16_8", "llmx_q4_1_quarter_rows16_16", "llmx_q4_1_quarter_routed16", "llmx_q4_1_quarter_routed16_g2", "llmx_q4_1_quarter_routed16_g4", "llmx_q4_1_quarter_routed16_g8", "llmx_q5_1_quarter_rows16_1", "llmx_q5_1_quarter_rows16_2", "llmx_q5_1_quarter_rows16_4", "llmx_q5_1_quarter_rows16_8", "llmx_q5_1_quarter_rows16_16", "llmx_q5_1_quarter_routed16", "llmx_q5_1_quarter_routed16_g2", "llmx_q5_1_quarter_routed16_g4", "llmx_q5_1_quarter_routed16_g8", "llmx_hc_mix", "llmx_hc_mix8", "llmx_hc_mix_q4_k", "llmx_hc_mix8_q4_k", "llmx_hc_mix_q4_k16", "llmx_hc_mix8_q4_k16", "llmx_hc_join_q4_k", "llmx_hc_join_q4_k16", "llmx_hc_entry", "llmx_hc_entry8", "llmx_hc_mix_q8", "llmx_hc_join_q8", "llmx_hc_mix_q8c", "llmx_moe_step_up_q4_k", "llmx_moe_step_up_q4_k_w", "llmx_moe_step_up_q5_k", "llmx_moe_step_up_q5_k_w", "llmx_moe_step_up_q6_k", "llmx_moe_step_up_q6_k_w", "llmx_moe_step_up_q4_0", "llmx_moe_step_up_q4_0_w", "llmx_moe_step_up_q4_1", "llmx_moe_step_up_q4_1_w", "llmx_moe_step_up_q5_0", "llmx_moe_step_up_q5_0_w", "llmx_moe_step_up_q5_1", "llmx_moe_step_up_q5_1_w", "llmx_moe_step_up_q8_0", "llmx_moe_step_up_q8_0_w", "llmx_moe_step_down_q8_0", "llmx_moe_step_down_q4_k", "llmx_moe_step_down_q5_k", "llmx_moe_step_down_q6_k", "llmx_moe_step_down_q4_0", "llmx_moe_step_down_q4_1", "llmx_moe_step_down_q5_0", "llmx_moe_step_down_q5_1", "llmx_moe_step_up_q4_k_c2", "llmx_moe_step_up_q4_k_c2_w", "llmx_moe_step_up_q5_k_c2", "llmx_moe_step_up_q5_k_c2_w", "llmx_moe_step_up_q6_k_c2", "llmx_moe_step_up_q6_k_c2_w", "llmx_moe_step_up_q4_0_c2", "llmx_moe_step_up_q4_0_c2_w", "llmx_moe_step_up_q4_1_c2", "llmx_moe_step_up_q4_1_c2_w", "llmx_moe_step_up_q5_0_c2", "llmx_moe_step_up_q5_0_c2_w", "llmx_moe_step_up_q5_1_c2", "llmx_moe_step_up_q5_1_c2_w", "llmx_moe_step_up_q4_k_c4", "llmx_moe_step_up_q4_k_c4_w", "llmx_moe_step_up_q5_k_c4", "llmx_moe_step_up_q5_k_c4_w", "llmx_moe_step_up_q6_k_c4", "llmx_moe_step_up_q6_k_c4_w", "llmx_moe_step_up_q4_0_c4", "llmx_moe_step_up_q4_0_c4_w", "llmx_moe_step_up_q4_1_c4", "llmx_moe_step_up_q4_1_c4_w", "llmx_moe_step_up_q5_0_c4", "llmx_moe_step_up_q5_0_c4_w", "llmx_moe_step_up_q5_1_c4", "llmx_moe_step_up_q5_1_c4_w", "llmx_moe_step_down_q4_k_c2", "llmx_moe_step_down_q5_k_c2", "llmx_moe_step_down_q6_k_c2", "llmx_moe_step_down_q4_0_c2", "llmx_moe_step_down_q4_1_c2", "llmx_moe_step_down_q5_0_c2", "llmx_moe_step_down_q5_1_c2", "llmx_moe_step_down_q4_k_c4", "llmx_moe_step_down_q5_k_c4", "llmx_moe_step_down_q6_k_c4", "llmx_moe_step_down_q4_0_c4", "llmx_moe_step_down_q4_1_c4", "llmx_moe_step_down_q5_0_c4", "llmx_moe_step_down_q5_1_c4", "llmx_moe_step_up_q4_k16", "llmx_moe_step_up_q4_k16_w", "llmx_moe_step_up_q5_k16", "llmx_moe_step_up_q5_k16_w", "llmx_moe_step_up_q6_k16", "llmx_moe_step_up_q6_k16_w", "llmx_moe_step_down_q4_k16", "llmx_moe_step_down_q5_k16", "llmx_moe_step_down_q6_k16", "llmx_moe_step_up_q4_k16_c2", "llmx_moe_step_up_q4_k16_c2_w", "llmx_moe_step_up_q5_k16_c2", "llmx_moe_step_up_q5_k16_c2_w", "llmx_moe_step_up_q6_k16_c2", "llmx_moe_step_up_q6_k16_c2_w", "llmx_moe_step_up_q4_k16_c4", "llmx_moe_step_up_q4_k16_c4_w", "llmx_moe_step_up_q5_k16_c4", "llmx_moe_step_up_q5_k16_c4_w", "llmx_moe_step_up_q6_k16_c4", "llmx_moe_step_up_q6_k16_c4_w", "llmx_moe_step_down_q4_k16_c2", "llmx_moe_step_down_q5_k16_c2", "llmx_moe_step_down_q6_k16_c2", "llmx_moe_step_down_q4_k16_c4", "llmx_moe_step_down_q5_k16_c4", "llmx_moe_step_down_q6_k16_c4", "llmx_f16_tile", "llmx_f8_e4m3_tile", "llmx_f32_tile", "llmx_q4_k_tile8_tall", "llmx_q5_k_tile8_tall", "llmx_q6_k_tile8_tall", "llmx_q4_k_tile8_square", "llmx_q5_k_tile8_square", "llmx_q6_k_tile8_square", "llmx_q8_0_rows16_1_walk3", "llmx_q8_0_rows16_1_walk5", "llmx_q8_0_routed16_walk3", "llmx_q8_0_routed16_walk5", "llmx_q8_0_routed16_walk3_add", "llmx_q8_0_routed16_walk5_add", "llmx_q8_0_rows16_1_pair", "llmx_q8_0_rows16_1_walk3_pair", "llmx_q8_0_rows16_1_walk5_pair", "llmx_q8_0_rows16_1_conv", "llmx_q8_0_rows8_1_conv", "llmx_q8_0_routed16_walk3_add_conv", "llmx_q8_0_routed16_walk5_add_conv", "llmx_q8_0_rows16_1_walk2", "llmx_q8_0_routed16_walk2", "llmx_q8_0_routed16_walk2_add", "llmx_q8_0_rows16_1_walk2_pair", "llmx_q8_0_routed16_walk2_add_conv", "llmx_q8_0_routed16_walk3_glu", "llmx_q8_0_routed16_walk5_glu", "llmx_f32_tile_mix", "llmx_bf16_tile", "llmx_bf16_tile_bf16", "llmx_bf16_cols1", "llmx_bf16_cols1_half", "llmx_bf16_cols2", "llmx_bf16_cols4", "llmx_bf16_cols2_wide", "llmx_bf16_cols4_wide", "llmx_twin_bf16", "llmx_q8_0_routed_half8_walk_add", "llmx_q8_0_routed_half8_walk_add_conv", "llmx_q8_0_routed_half8_walk3_glu", "llmx_q8_0_rows16_1_walk1", "llmx_q8_0_rows16_1_single", "llmx_moe_step_down1_q4_k", "llmx_moe_step_down1_q6_k", "llmx_moe_step_down_q8_0_p16", "llmx_moe_step_up_q8_0_n", "llmx_q4_k_tile8_rows", "llmx_q4_k_tile8_pack", "llmx_q4_kt_tile8", "llmx_q4_kt_rows8_2", "llmx_q4_kt_rows8_4", "llmx_q4_kt_rows8_8", "llmx_q4_kt_rows8_16", "llmx_q4_kt_rows8_1", "llmx_hcx_entry", "llmx_hcx_entry4", "llmx_q6_k_head1", "llmx_q6_k_head2", "llmx_q6_k_head4", "llmx_moe_step_fused_q4_k_q5_k_1", "llmx_moe_step_fused_q4_k_q5_k_2", "llmx_moe_step_fused_q4_k_q6_k_1", "llmx_moe_step_fused_q4_k_q6_k_2", "llmx_moe_step_fused_q4_k_q5_k_w1", "llmx_moe_step_fused_q4_k_q5_k_w2", "llmx_moe_step_fused_q4_k_q6_k_w1", "llmx_moe_step_fused_q4_k_q6_k_w2", "llmx_moe_step_fused_q5_k_q5_k_1", "llmx_moe_step_fused_q5_k_q5_k_2", "llmx_moe_step_fused_q5_k_q6_k_1", "llmx_moe_step_fused_q5_k_q6_k_2", "llmx_moe_step_fused_q5_k_q5_k_w1", "llmx_moe_step_fused_q5_k_q5_k_w2", "llmx_moe_step_fused_q5_k_q6_k_w1", "llmx_moe_step_fused_q5_k_q6_k_w2", "llmx_moe_step_fused_q4_k_q5_k_p", "llmx_moe_step_fused_q4_k_q6_k_p", "llmx_moe_step_fused_q4_k_q5_k_wp", "llmx_moe_step_fused_q4_k_q6_k_wp", "llmx_moe_step_fused_q5_k_q5_k_p", "llmx_moe_step_fused_q5_k_q6_k_p", "llmx_moe_step_fused_q5_k_q5_k_wp", "llmx_moe_step_fused_q5_k_q6_k_wp", "llmx_bf16_wide_tile", "llmx_rb_up_q4_k", "llmx_rb_up_q5_k", "llmx_rb_down_q5_k", "llmx_rb_down_q6_k", "llmx_rbv_up_q4_k", "llmx_rbv_up_q5_k", "llmx_rbv_down_q5_k", "llmx_rbv_down_q6_k", "llmx_pack_lv4", "llmx_lv4g_q4_k", "llmx_lv4g_q5_k", "llmx_lv4g_q5_k_512", "llmx_lv4g_q6_k_512", "llmx_lv4t_q4_k", "llmx_lv4t_q5_k", "llmx_lv4t_q6_k", "llmx_lv4m_q4_k", "llmx_lv4m_q5_k", "llmx_lv4m_q6_k", "llmx_lv4n_q4_k", "llmx_lv4n_q5_k", "llmx_lv4n_q6_k", "llmx_lv4s_q4_k", "llmx_lv4s_q5_k", "llmx_lv4s_q6_k"};
     // A type's twin kernels by form and columns, with its routed builds' break-evens and tile extents (docs/src/backends-gpu.md, weight types).
     // kKernels marks a build the type lacks.
     struct TwinKernels {
@@ -5843,6 +5927,18 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     // A weight's scales on the device, null without them (check_weight admits them).
     static const float* scales(const WeightView& w) { return w.scales.buffer ? f32(w.scales) : nullptr; }
     // Whether every weight holds the file's rows, as bytes() reads them; a fused build that reads its weights through bytes() takes a call only where they all do.
+    // mi50-qwen4: a step's expert stacks all in lv4.
+    static bool lv4_stacks(const MoeStep& m) {
+        for (const CSlice& w : {CSlice(m.gate.weight.data), CSlice(m.up.weight.data), CSlice(m.down.data)})
+            if (!w.buffer || as_gpu<Api>(*w.buffer).layout != kLayoutLv4) return false;
+        return true;
+    }
+    // An lv4 stack's bytes, for the kernels that read that layout.
+    static const uint8_t* lv4_bytes(CSlice s) {
+        const GpuBuffer<Api>& b = as_gpu<Api>(*s.buffer);
+        if (b.layout != kLayoutLv4) throw std::logic_error(Api::prefix + "an lv4 read of a matrix in another layout");
+        return (const uint8_t*)b.data() + s.offset * sizeof(float);
+    }
     static bool file_rows(std::initializer_list<CSlice> weights) {
         return std::none_of(weights.begin(), weights.end(), [](const CSlice& w) { return w.buffer && as_gpu<Api>(*w.buffer).layout; });
     }
@@ -6552,6 +6648,105 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         }
         const unsigned* ids = (const unsigned*)f32(routing.ids);
         constexpr size_t kGridY = 65535, kGroupExperts = 1024;   // HIP's grid height; the experts llmx_moe_group counts in shared memory
+        // mi50-qwen4: lv4 stacks (kernels/mi50_rbmoe.h groupv): every call groups its entries by expert, 64 at most a group.
+        if (as_gpu<Api>(*proj[0].weight.data.buffer).layout == kLayoutLv4) {
+            const bool wide = nin == 2048 && (type == quant::GGML_TYPE_Q4_K || type == quant::GGML_TYPE_Q5_K), narrow = nin == 512 && (type == quant::GGML_TYPE_Q5_K || type == quant::GGML_TYPE_Q6_K);
+            if (dtype != Dtype::int8 || nproj > 2 || (!wide && !narrow) || routing.n_expert > kGroupExperts)
+                throw std::runtime_error(Api::prefix + "an lv4 routed product outside the shapes its builds take");
+            struct LvGroup {
+                const unsigned char* w[2];
+                float* y[2];
+                unsigned long long nout[2], stride[2];
+                const unsigned* tab;
+                unsigned long long order0, per;
+                const signed char* q;
+                const float* d;
+                unsigned start1, nproj, nin, pad;
+            };
+            LvGroup g{};
+            unsigned tiles = 0;
+            for (size_t p = 0; p < nproj; ++p) {
+                if (proj[p].first || proj[p].pitch || proj[p].rows % 64) throw std::runtime_error(Api::prefix + "an lv4 routed product over a window");
+                g.w[p] = lv4_bytes(proj[p].weight.data);
+                g.y[p] = f32(proj[p].out);
+                g.nout[p] = proj[p].rows;
+                g.stride[p] = quant::row_bytes(type, nin, proj[p].rows);
+                if (p == 1) g.start1 = tiles;
+                tiles += (unsigned)(proj[p].rows / 64);
+            }
+            g.nproj = (unsigned)nproj;
+            g.nin = (unsigned)nin;
+            g.per = per;
+            // The K tile's body on lv4 (llmx_lv4t_*: kernels/int16.gpu, k_tile LV4), every group of at most 64 entries in one build.
+            if (!lv4_group_) {
+                const int ti = type == quant::GGML_TYPE_Q4_K ? 0 : type == quant::GGML_TYPE_Q5_K ? 1 : 2;
+                // as the file rows' builds split a call: the stream up to 8 entries (Q4_K's and Q6_K's to 16), Q5_K's narrow tile to 16, the
+                // mid tile to 32, the tile past that; each returns for the others' groups
+                const Kernel tks[4] = {static_cast<Kernel>(kLv4tQ4K + ti), static_cast<Kernel>(kLv4mQ4K + ti), ti == 1 ? kLv4nQ5K : kKernels, static_cast<Kernel>(kLv4sQ4K + ti)};
+                const TwinKernels& rk = row_form(*kinds.twin, nin, true);
+                auto [tq, td, ts] = twin_of(X, xrows, nin, true, twin_map({}, xrows, nin), rk.tile_sums);
+                const unsigned tchunk = kTileRows, tgroups = (unsigned)((entries + tchunk - 1) / tchunk + std::min(routing.n_expert, entries));
+                const size_t ttab_bytes = moe_tab_bytes(tgroups, entries);
+                if (!moe_tab_ || moe_tab_->size() < ttab_bytes) moe_tab_ = alloc(ttab_bytes, Memory::device);
+                unsigned* ttab = (unsigned*)as_gpu<Api>(*moe_tab_).data();
+                unsigned tne = (unsigned)entries, tnx = (unsigned)routing.n_expert, tng = tgroups, tch = tchunk;
+                launch_writing({{ttab, ttab_bytes / sizeof(float)}}, kMoeGroup, tnx, 1, Args(ids, ttab, tne, tnx, tng, tch));
+                const size_t nblk = nin / 32;
+                if (nblk * kTileOut * 34 + 64 > 0xffffffffull || (xrows * nblk) * 32 > 0xffffffffull)
+                    throw std::runtime_error(Api::prefix + "a routed tile's rows are too wide for its 32-bit offsets");
+                TileCall t{};
+                TileGroups tg{ttab, 4ull * tgroups, per, 0, {}};
+                size_t gx = 0;
+                for (size_t p = 0; p < nproj; ++p) {
+                    t.w[p] = g.w[p];
+                    t.y[p] = g.y[p];
+                    t.nout[p] = proj[p].rows;
+                    t.f[p] = nullptr;
+                    t.start[p] = (unsigned)gx;
+                    gx += (proj[p].rows + kTileOut - 1) / kTileOut;
+                    tg.stride[p] = g.stride[p];
+                }
+                t.nproj = (unsigned)nproj;
+                t.nin = nin;
+                t.kper = (unsigned)nblk;
+                t.parts = 1;
+                t.xrow = (unsigned)nblk;
+                t.xblock = 1;
+                t.xs = ts;
+                for (const Kernel tk : tks)
+                    for (size_t first = 0; tk != kKernels && first < tgroups; first += kGridY) {
+                        tg.first = first;
+                        const bool stream = tk == static_cast<Kernel>(kLv4sQ4K + ti);
+                        launch(tk, (unsigned)gx, (unsigned)std::min<size_t>(kGridY, tgroups - first), Args(t, tg, (const signed char*)tq, td), 1, stream ? kStreamLanes : kThreads);
+                    }
+                record_matrix_path(MatrixPath::block_int8);
+                for (size_t p = 0; p < nproj; ++p) forget_written(g.y[p], proj[p].rows * entries);
+                return;
+            }
+            auto [q, d, xs] = twin_of(X, xrows, nin, true, twin_map({}, xrows, nin), false);
+            (void)xs;
+            g.q = (const signed char*)q;
+            g.d = d;
+            const unsigned chunk = 64, groups = (unsigned)((entries + chunk - 1) / chunk + std::min(routing.n_expert, entries));
+            const size_t tab_bytes = moe_tab_bytes(groups, entries);
+            if (!moe_tab_ || moe_tab_->size() < tab_bytes) moe_tab_ = alloc(tab_bytes, Memory::device);
+            unsigned* tab = (unsigned*)as_gpu<Api>(*moe_tab_).data();
+            unsigned ne = (unsigned)entries, nx = (unsigned)routing.n_expert, ng = groups, ch = chunk;
+            launch_writing({{tab, tab_bytes / sizeof(float)}}, kMoeGroup, nx, 1, Args(ids, tab, ne, nx, ng, ch));
+            g.tab = tab;
+            g.order0 = 4ull * groups;
+            const Kernel kern = wide ? (type == quant::GGML_TYPE_Q4_K ? kLv4gQ4K : kLv4gQ5K) : (type == quant::GGML_TYPE_Q5_K ? kLv4gQ5K512 : kLv4gQ6K512);
+            const unsigned threads = wide ? 512 : type == quant::GGML_TYPE_Q5_K ? 128 : 64;
+            for (size_t first = 0; first < groups; first += kGridY) {
+                LvGroup gg = g;
+                gg.tab = tab + 4 * first;
+                gg.order0 = 4ull * groups - 4 * first;
+                launch(kern, tiles, (unsigned)std::min<size_t>(kGridY, groups - first), Args(gg), 1, threads);
+            }
+            record_matrix_path(MatrixPath::block_int8);
+            for (size_t p = 0; p < nproj; ++p) forget_written(g.y[p], proj[p].rows * entries);
+            return;
+        }
         unsigned long long ni = nin;
         if (integer(proj, nproj, dtype)) {
             const bool int8 = dtype == Dtype::int8;
@@ -7915,7 +8110,9 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     const bool fused_step_on_ = std::getenv("LLMX_FUSED_STEP") != nullptr;   // mi50-qwen4: the fused step's gate/up and down as one launch (moe_step); opt-in: tg128 121.5 off vs 120.2 on (tools/mi50/README.md)
     const bool fused_pre_on_ = std::getenv("LLMX_FUSED_PRE") != nullptr;   // mi50-qwen4: the fused step's down loads its weights before the wait (down_pre); opt-in, slower than v1 (tools/mi50/README.md)
     const bool rbmoe_on_ = std::getenv("LLMX_RBMOE") != nullptr;   // mi50-qwen4: the decode step's gate/up and down on kernels/mi50_rbmoe.h (Ruby's split of the work on the file's rows); opt-in: slower (tools/mi50/README.md)
-    const bool copy_list_on_ = std::getenv("LLMX_NO_COPYLIST") == nullptr;   // mi50-qwen4: held device copies in a row as one llmx_copy_list launch (copy_list)
+    const bool copy_list_on_ = std::getenv("LLMX_NO_COPYLIST") == nullptr;
+    const bool lv4_on_ = std::getenv("LLMX_LV4") != nullptr;
+    const bool lv4_group_ = std::getenv("LLMX_LV4_GROUP") != nullptr;   // mi50-qwen4: lv4 prompt products on groupv (kernels/mi50_rbmoe.h) instead of the K tile   // mi50-qwen4: K-quant expert stacks in Ruby's v4 layout (repack_layout, kernels/mi50_rbmoe.h); opt-in   // mi50-qwen4: held device copies in a row as one llmx_copy_list launch (copy_list)
     std::array<typename Api::Function, kKernels> kernels_{};
     std::array<typename Api::Event, kEvents> events_{};
     std::array<std::atomic<uint32_t>, kEvents> syncing_{};   // per event slot, the threads in its synchronise (done, record)

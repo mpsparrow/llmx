@@ -2167,6 +2167,37 @@ struct WBased {
     unsigned blk, lane;
     template <typename T, int N> __device__ void get(unsigned uni, unsigned l, T (&v)[N]) const { gpu_based_load(base, blk + uni, lane + l, v); }
 };
+// mi50-qwen4: a block of an lv4 expert stack (kernels/mi50_rbmoe.h): the row's unit as a pointer, the row's 16-byte slot in a quad and the
+// block's byte offset in the unit (Q6_K's second block of a pair at 210). A read inside one 16-byte quad is one load; any other a load
+// an element, each element 2-byte aligned at most, so none crosses a quad. The unit's tail words (Q6_K's word 104) sit a word a lane.
+struct WLv4 {
+    const unsigned char* unit;
+    unsigned slot, blk, words;   // slot: the lane's row in its group times 16; words: the unit's W
+    __device__ const unsigned char* at(unsigned off) const {
+        const unsigned q = off / 16;
+        return q < words / 4 ? unit + q * 1024 + slot + off % 16 : unit + (words / 4) * 1024 + ((off - (words / 4) * 16) / 4) * 256 + slot / 4 + off % 4;
+    }
+    template <typename T, int N> __device__ void get(unsigned uni, unsigned l, T (&v)[N]) const {
+        const unsigned off = blk + uni + l;
+        if (off % 16 + N * sizeof(T) <= 16 && off / 16 < words / 4) {
+            struct V { T x[N]; } r = *(const V*)at(off);
+#pragma unroll
+            for (int i = 0; i < N; ++i) v[i] = r.x[i];
+        } else if constexpr (N * sizeof(T) == 8) {
+            // 8 bytes across two quads (Q6_K's second block, 2 bytes off its words): the three words around them, shifted
+            const unsigned a = off & ~3u, sh = off & 3u;
+            const unsigned w0 = *(const unsigned*)at(a), w1 = *(const unsigned*)at(a + 4), w2 = sh ? *(const unsigned*)at(a + 8) : 0u;
+            struct V { T x[N]; };
+            const unsigned two[2] = {sh ? __builtin_amdgcn_alignbyte(w1, w0, sh) : w0, sh ? __builtin_amdgcn_alignbyte(w2, w1, sh) : w1};
+            const V r = __builtin_bit_cast(V, two);
+#pragma unroll
+            for (int i = 0; i < N; ++i) v[i] = r.x[i];
+        } else {
+#pragma unroll
+            for (int i = 0; i < N; ++i) v[i] = *(const T*)at(off + i * sizeof(T));
+        }
+    }
+};
 // Whether a type's KRaw reads a based block (WBased); the others read by pointer, and so does MXFP4, which aligns its reads by the address.
 template <typename KT, typename = void> struct KBased { static constexpr bool value = false; };
 template <typename KT> struct KBased<KT, decltype(std::declval<KRaw<KT>&>().load(std::declval<const WBased&>(), 0u, 0u))> { static constexpr bool value = !__is_same(KT, rq::MXFP4); };
@@ -2180,8 +2211,9 @@ template <bool Q5> struct K45Raw {
         q[0] = w[qo / 4], q[1] = w[qo / 4 + 1];
         if constexpr (Q5) h[0] = w[4 + 2 * part], h[1] = w[5 + 2 * part];
     }
-    // The K tile's read of the same words through its based block (WBased).
-    __device__ void load(const WBased& b, unsigned sub, unsigned part) {
+    // The K tile's read of the same words through its based block (WBased, or mi50-qwen4's WLv4).
+    template <typename B, typename = decltype(&B::template get<unsigned, 4>)>
+    __device__ void load(const B& b, unsigned sub, unsigned part) {
         unsigned w[4];
         b.get(0, 0, w);
         dm = w[0], sc[0] = w[1], sc[1] = w[2], sc[2] = w[3];
@@ -2189,7 +2221,7 @@ template <bool Q5> struct K45Raw {
         if constexpr (Q5) b.get(16, 8 * part, h);
     }
     // Sub-block 2j + 1 reads the same words as sub-block 2j, its nibbles the high ones.
-    __device__ void pair(const K45Raw& e, const WBased&, unsigned, unsigned) { *this = e; }
+    template <typename B> __device__ void pair(const K45Raw& e, const B&, unsigned, unsigned) { *this = e; }
     __device__ void decode(unsigned sub, unsigned, unsigned (&v)[2], float& ds, float& dmin) const {
         unsigned s, m;
         k45_scale_min(sc, sub, s, m);
@@ -2242,7 +2274,8 @@ template <> struct KRaw<rq::Q6_K> {
         sc = ((const signed char*)b)[192 + 8 * n + (part >> 1) + 2 * quarter];
         d = *(const unsigned short*)(b + 208);
     }
-    __device__ void load(const WBased& b, unsigned sub, unsigned part) {
+    template <typename B, typename = decltype(&B::template get<unsigned short, 4>)>
+    __device__ void load(const B& b, unsigned sub, unsigned part) {
         const unsigned n = sub >> 2, quarter = sub & 3;
         b.get(64 * n + 32 * (quarter & 1), 8 * part, lo), b.get(128 + 32 * n, 8 * part, hi);
         signed char s[1];
@@ -2251,7 +2284,7 @@ template <> struct KRaw<rq::Q6_K> {
         sc = s[0], d = e[0];
     }
     // Sub-block 2j + 1 shares sub-block 2j's high bits and block scale, so only its low nibbles and sub-scale are read.
-    __device__ void pair(const KRaw& e, const WBased& b, unsigned sub, unsigned part) {
+    template <typename B> __device__ void pair(const KRaw& e, const B& b, unsigned sub, unsigned part) {
         const unsigned n = sub >> 2, quarter = sub & 3;
 #pragma unroll
         for (int i = 0; i < 4; ++i) hi[i] = e.hi[i];
@@ -3128,9 +3161,10 @@ __device__ void k_tile(const TileCall& c, const QT* q, const float* dx, const Ti
     else k_vec<KT, QT, ROUTED, ROWS>(c, q, dx, tg);
 }
 #define LLMX_KVEC template <typename KT, typename QT, bool ROUTED, int ROWS, typename RAW> __device__ void k_vec(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg)
+#define LLMX_KVEC_NO_LV4 1
 #else
 // Without tensor cores k_tile is the vector body itself, with no call between, so the HIP builds keep their code objects.
-#define LLMX_KVEC template <typename KT, typename QT, bool ROUTED = false, int ROWS = kTileRows, int COLUMNS = 4, typename RAW = KRaw<KT>> __device__ void k_tile(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg = TileGroups{})
+#define LLMX_KVEC template <typename KT, typename QT, bool ROUTED = false, int ROWS = kTileRows, int COLUMNS = 4, typename RAW = KRaw<KT>, bool LV4 = false> __device__ void k_tile(const TileCall& c, const QT* q, const float* dx, const TileGroups& tg = TileGroups{})
 #endif
 
 // One copy of each field serves all three Q4_K group sizes. Three copies leave room for only one block per MI50 compute unit.
@@ -3149,7 +3183,12 @@ LLMX_KVEC {
     const unsigned long long nout = c.nout[pi], nrows = ROUTED ? tg.tab[4 * gi + 2] : c.nrows, nin = c.nin;
     // A K-type's routed group runs in the build of the fewest rows that holds it: the stream up to kStreamRows in 8 bits and MXFP4's thin build up to kThinRows in 16, then the narrow, mid and full tiles.
     constexpr unsigned long long LO = ROWS == kNarrowRows ? (sizeof(QT) == 1 ? kStreamRows : __is_same(KT, rq::MXFP4) ? kThinRows : 0) : ROWS == kMidRows ? kNarrowRows : kMidRows;
+#ifndef LLMX_KVEC_NO_LV4
+    // mi50-qwen4: lv4's builds split the groups as the file rows' do (stream, narrow, mid, tile)
     if (ROUTED && (nrows <= LO || nrows > (unsigned long long)ROWS)) return;
+#else
+    if (ROUTED && (nrows <= LO || nrows > (unsigned long long)ROWS)) return;
+#endif
 #ifdef LLMX_DOT16
     constexpr bool small_group = ROUTED && ROWS == kNarrowRows && __is_same(KT, rq::Q4_K) && sizeof(QT) == 2;
     if constexpr (small_group && COLUMNS == 4) {
@@ -3233,6 +3272,15 @@ LLMX_KVEC {
             xok[s] = k < kend && b < nrows;
             const unsigned long long kk = k < kend ? k : 0;
             const auto src = [&] {
+#ifndef LLMX_KVEC_NO_LV4
+                if constexpr (LV4) {
+                    // mi50-qwen4: row o's unit holding block kb of an lv4 stack, Q6_K two blocks a unit
+                    constexpr unsigned PAIR = __is_same(KT, rq::Q6_K) ? 2 : 1, W = __is_same(KT, rq::Q4_K) ? 36 : __is_same(KT, rq::Q5_K) ? 44 : 105;
+                    const unsigned long long kb = kk / (KT::values / 32), oo = o < nout ? o : 0, U = nin / KT::values / PAIR;
+                    const unsigned char* ebase = c.w[pi] + (ROUTED ? tg.tab[4 * gi] * tg.stride[pi] : 0);
+                    return WLv4{ebase + ((oo / 64) * U + kb / PAIR) * (unsigned long long)(W * 256), (unsigned)(oo % 64) * 16, (unsigned)(kb % PAIR) * KT::bytes, W};
+                } else
+#endif
                 if constexpr (BASED) return WBased{wb, (unsigned)(kk / (KT::values / 32) * (LB * LT)), wlo};
                 else return wrow + (kk / (KT::values / 32)) * KT::bytes;
             }();
@@ -3667,6 +3715,33 @@ template <typename KT, int NB> struct StreamWords {
 #pragma unroll
         for (int i = 0; i < n; ++i) w[i] = aligned ? raw[i] : s ? byte_align(raw[i + 1], raw[i], s) : raw[i];
     }
+    // mi50-qwen4: the same words from an lv4 unit (kernels/mi50_rbmoe.h): unit u's W words of the lane's row, its 16-byte slot `slot`,
+    // the block at byte `blk` of the unit (Q6_K's second block of a pair at 210: words 52 on, shifted 2 bytes). Quads load whole.
+    template <int W>
+    __device__ void load_lv4(const unsigned char* unit, unsigned slot, unsigned blk) {
+        static_assert(NB == 1, "an lv4 stream load is one block");
+        const unsigned k0 = blk / 4, s = blk % 4;   // k0 a multiple of 4 (0, or 52 for Q6_K's second block)
+        constexpr int Q = W / 4, G = (n + 1 + 3) / 4;
+        unsigned raw[4 * G];
+        // group g: words k0 + 4 g .. + 3, one quad load where the unit's quads hold all four, else a word each (Q6_K's tail word 104)
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const unsigned k = k0 + 4 * g;
+            if (k + 3 < 4u * Q) {
+                const QWords<4> v = *(const QWords<4>*)(unit + (k / 4) * 1024 + slot);
+                raw[4 * g] = v.x, raw[4 * g + 1] = v.y, raw[4 * g + 2] = v.z, raw[4 * g + 3] = v.w;
+            } else {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const unsigned kt = k + t;
+                    raw[4 * g + t] = kt >= (unsigned)W ? 0u : kt < 4u * Q ? *(const unsigned*)(unit + (kt / 4) * 1024 + slot + (kt % 4) * 4)
+                                                                         : *(const unsigned*)(unit + Q * 1024 + (kt - 4 * Q) * 256 + slot / 4);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < n; ++i) w[i] = s ? byte_align(raw[i + 1], raw[i], s) : raw[i];
+    }
 };
 
 // Block i's 32-value block sub as eight words of byte values with its scale, and min for the K-quants, per half: Q8_0's words as they are, the others through their KRaw.
@@ -3744,7 +3819,7 @@ template <> struct StreamScalar<rq::Q4_1> { static constexpr bool value = true; 
 template <> struct StreamScalar<rq::Q5_0> { static constexpr bool value = true; };
 template <> struct StreamScalar<rq::Q5_1> { static constexpr bool value = true; };
 
-template <typename KT, unsigned LO = 0, unsigned HI = kStreamRows>
+template <typename KT, unsigned LO = 0, unsigned HI = kStreamRows, bool LV4 = false>
 __device__ void routed_stream(const TileCall& c, const TileGroups& tg, const signed char* q, const float* dx) {
     constexpr bool Q8 = std::is_same<KT, rq::Q8_0>::value, SCALAR = StreamScalar<KT>::value;
     constexpr int H = StreamDecode<KT>::H, SUBS = KT::values / 32, R = (int)HI;
@@ -3856,7 +3931,13 @@ __device__ void routed_stream(const TileCall& c, const TileGroups& tg, const sig
 #pragma unroll 1
         for (unsigned l = l0; l < l1; ++l) {
             StreamWords<KT, NB> wc;
-            wc.load(wrow + (unsigned long long)l * NB * KT::bytes);
+            if constexpr (LV4) {
+                // mi50-qwen4: row o's unit holding block l of an lv4 stack
+                constexpr unsigned PAIR = __is_same(KT, rq::Q6_K) ? 2 : 1, W = __is_same(KT, rq::Q4_K) ? 36 : __is_same(KT, rq::Q5_K) ? 44 : 105;
+                const unsigned long long oo = o < nout ? o : 0, U = c.nin / KT::values / PAIR;
+                const unsigned char* unit = c.w[pi] + tg.tab[4 * gi] * tg.stride[pi] + ((oo / 64) * U + l / PAIR) * (unsigned long long)(W * 256);
+                wc.template load_lv4<W>(unit, (unsigned)(oo % 64) * 16, (l % PAIR) * KT::bytes);
+            } else wc.load(wrow + (unsigned long long)l * NB * KT::bytes);
             compute(wc, l * NB * SUBS - k0, k0);
         }
         // Past the last whole load, one block at a time.
@@ -6784,6 +6865,21 @@ LLMX_STEP(q6_k16, rq::Q6_K, short)
 // ---- mi50-qwen4: the decode MoE step after Ruby's kernels (kernels/mi50_rbmoe.h) ----
 #if GPU_DOT4 && GPU_WAVE == 64
 #include "backends/gpu/kernels/mi50_rbmoe.h"
+#ifndef LLMX_KVEC_NO_LV4
+// lv4 stacks' prompt products: the K tile's body over every group of 64 entries at most (routed()'s lv4 branch)
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4t_q4_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q4_K, signed char, true, kTileRows, 4, KRaw<rq::Q4_K>, true>(c, q, dx, g); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4t_q5_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q5_K, signed char, true, kTileRows, 4, KRaw<rq::Q5_K>, true>(c, q, dx, g); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4t_q6_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q6_K, signed char, true, kTileRows, 4, KRaw<rq::Q6_K>, true>(c, q, dx, g); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4m_q4_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q4_K, signed char, true, kMidRows, 4, KRaw<rq::Q4_K>, true>(c, q, dx, g); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4m_q5_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q5_K, signed char, true, kMidRows, 4, KRaw<rq::Q5_K>, true>(c, q, dx, g); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4m_q6_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q6_K, signed char, true, kMidRows, 4, KRaw<rq::Q6_K>, true>(c, q, dx, g); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4n_q4_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q4_K, signed char, true, kNarrowRows, 4, KRaw<rq::Q4_K>, true>(c, q, dx, g); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4n_q5_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q5_K, signed char, true, kNarrowRows, 4, KRaw<rq::Q5_K>, true>(c, q, dx, g); }
+extern "C" __global__ void __launch_bounds__(kStreamLanes) llmx_lv4s_q4_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { routed_stream<rq::Q4_K, 0, kStreamRows, true>(c, g, q, dx); routed_stream<rq::Q4_K, kStreamRows, kNarrowRows, true>(c, g, q, dx); }
+extern "C" __global__ void __launch_bounds__(kStreamLanes) llmx_lv4s_q5_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { routed_stream<rq::Q5_K, 0, kStreamRows, true>(c, g, q, dx); }
+extern "C" __global__ void __launch_bounds__(kStreamLanes) llmx_lv4s_q6_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { routed_stream<rq::Q6_K, 0, kStreamRows, true>(c, g, q, dx); routed_stream<rq::Q6_K, kStreamRows, kNarrowRows, true>(c, g, q, dx); }
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4n_q6_k(LLMX_GRID_CONST TileCall c, LLMX_GRID_CONST TileGroups g, const signed char* q, const float* dx) { k_tile<rq::Q6_K, signed char, true, kNarrowRows, 4, KRaw<rq::Q6_K>, true>(c, q, dx, g); }
+#endif
 #endif
 
 // ---- mi50-qwen4: Qwen4-35B-A3B's hyper-connection entry on gfx906 (kernels/mi50_hcx.h; tools/mi50/hcx.gpu times the same code) ----

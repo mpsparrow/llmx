@@ -2016,7 +2016,8 @@ private:
                 weight.data = take(i, device + member);
             }
             if (role.kind == RoleKind::matrix) b.prepare_matrix(weight.operand(), weight.nin, weight.nout);
-            if (role.kind == RoleKind::matrix && role.repack) {
+            // mi50-qwen4: an expert stack a load may repack too (LLMX_LV4), its buffer holding every expert's `nout` rows.
+            if ((role.kind == RoleKind::matrix || role.kind == RoleKind::experts) && role.repack) {
                 std::pair<size_t, size_t>& n = repacked[device + member];
                 ++n.first;
                 n.second += b.repack_matrix(weight.operand(), weight.nin, weight.nout);

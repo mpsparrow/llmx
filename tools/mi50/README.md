@@ -212,6 +212,44 @@ equal, plain and drafted; decode ppl 5.60519, prompt ppl 8192 3.95453 as build79
 - The slow mode is not fclk under `high` either: sampling pp_dpm_fclk during tg128 shows level 7 (1278) in slow (112.8) and fast
   (121.6) runs alike, and the COMPUTE power profile does not change it (`q11`, 3 rounds).
 
+## Ruby ports (2026-12-09, day; branch `merge-test-1208`)
+
+**Where Ruby's drafted speed came from.** Ruby's G9_MTP_PROF on the red-black-tree prompt (ms a cycle, depth 1 / 2 / 3): verify body
+9.82 / 12.03 / 14.24, draft steps 1.37 / 2.48 / 3.57, total 12.05 / 15.45 / 18.85 at 1.89 / 2.66 / 3.22 tokens a cycle. llmx's draft
+step is cheaper (~0.5 ms with its head); its verify is not: the server's own price table (fast mode) gives 8.2 / 12.6 / 14.3 / 16.9 ms
+for 1 / 2 / 3 / 4 rows against Ruby's ~7.9 / 10.7 / 13.0 / 15.3. Most of the rest of the code-reply gap was acceptance: llmx's head on
+the first 65536 ids kept 76 / 62 / 47% of drafts at positions 1 / 2 / 3 where the full vocabulary keeps 89 / 74 / 58% (Ruby 88 / 74 /
+60%). Engram lookups wait 0.2-0.35 ms a pass in serving (the server's lookup_wait_ms), not the 1.2 ms a rocprof trace of a cold
+generate shows.
+
+**Frequency-ranked draft head** (`LLMX_DRAFT_RANK`, kept): the draft reads the head rows of the LLMX_DRAFT_VOCAB ids the model writes
+most, a copy made at the first draft (llmx_map_ids maps the argmax back), room for it kept in the plan (memory_kept). The ranking:
+`draft_corpus.py` (220 of the model's own replies at temperature 0.7, code in 20 languages, prose, structured output, tool calls,
+30% thinking; 116k tokens, 12318 distinct ids) then `draft_rank.py`. The first 65536 ids cover 96.95% of those tokens and miss
+<|im_end|>, <think>, </think> and <tool_call> (all above 248000). Generate, DM 3, 512 tokens: red-black tree 137.5 / 147.2 -> 154.9 /
+161.1, LRU cache 130.0 / 146.3 -> 148.5 / 155.7 tok/s (ranked 32768 alike, 16384 a little lower, the full head 145-148). Served
+(cmpbench, greedy), production build92 against build95 ranked, alternating, same-mode pairs: code 144.0 -> 150.9 and 145.7 -> 153.8,
+output after 12.7k 128.9 -> 138.1, after 59k 122.4 -> 126.6; prose and prompts level. Drafts kept by position: 78 / 63 / 39 -> 81 / 65 /
+51%. Same text (drafting is lossless; spec DM 3 / 5 identical).
+
+**Copy lists** (`LLMX_NO_COPYLIST` off switch, kept): device copies held in a row flush as one llmx_copy_list launch (a verify's ~110
+saved-row copies). Same bits; price table level (4 rows 16.86 vs 16.98 ms).
+
+**Ruby's MoE split on the file's rows** (`LLMX_RBMOE`, opt-in, dropped): a lane a row and a wave a superblock (k_q4_gu / k_q4_down) on
+GGUF's own blocks: gate/up 80 us (nontemporal loads re-read each line from memory) or 56 us (plain loads; the shared expert's
+lane-a-row reads at a 2176-byte stride the slow part) against llmx's 29. tools/mi50/rubymoe.cpp (Q4_K gate/up, 8 routed rows):
+file rows 27.3 us, Ruby's v4 layout 20.2 us at one row, 77.9 / 55.6 at four. (build95 and build96 ran this by default; their plain
+tg128 of 87 / 107 tok/s in later A/Bs is that, not the machine.)
+
+**lv4: Ruby's v4 layout for the expert stacks** (`LLMX_LV4`, opt-in while the prompt path is tuned): the load repacks every routed
+gate, up and down stack (Q4_K / Q5_K rows of 2048, Q5_K / Q6_K rows of 512; 120 stacks) in place through the Q4_K repack's machinery
+(repack_matrix, layout id 2), the units' 16-byte words lane-major (llmx_pack_lv4). Decode and verify steps on llmx_rbv_up / down
+(routed rows from lv4, the shared expert a wave a row); prompt products first on a grouped lane-a-row kernel (llmx_lv4g_*), then on
+the K tile's own body reading lv4 through an accessor (WLv4; llmx_lv4t_*). Gates: decode ppl 5.60232, prompt ppl 4096x2 4.73146,
+drafting identity DM 3 / 5. Plain kernels a token: gate/up Q4_K 28.9 -> 31.9, Q5_K 32.8 -> 31.3, down Q6_K 29.7 -> 23.2, Q5_K 20.5 ->
+23.2 us. Served (ranked head), fast mode: price table 8.22 / 12.56 / 14.31 / 16.86 -> 8.07 / 12.42 / 13.75 / 16.02 ms, code 160.4 ->
+174.4 tok/s, output after 12.7k 149.2; with the grouped prompt kernel pp512 1691 -> 1381 and 12.7k prompts 1405 -> 1170 tok/s.
+
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 
 | phase ends at (us from the first block's start) | median | last block |

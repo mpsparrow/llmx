@@ -605,6 +605,12 @@ public:
             for (infer::Role& r : layer.roles)
                 r.repack = r.kind == RoleKind::matrix && (r.id == attn_qkv || r.id == attn_gate || r.id == ssm_out || r.id == attn_q || r.id == attn_k || r.id == attn_v ||
                                                           r.id == attn_output || r.id == index_q || r.id == index_k);
+            // mi50-qwen4: LLMX_LV4 repacks the routed stacks into Ruby's v4 layout, which the GPU backend's step and prompt builds read
+            // (kernels/mi50_rbmoe.h); the drafter's block keeps the file's rows.
+            static const bool lv4 = std::getenv("LLMX_LV4") != nullptr;
+            if (lv4)
+                for (infer::Role& r : layer.roles)
+                    if (r.kind == RoleKind::experts && (r.id == ffn_gate_exps || r.id == ffn_up_exps || r.id == ffn_down_exps)) r.repack = true;
         }
         p.context_length = size_t(c.context_length);
         p.residual = size_t(R);
