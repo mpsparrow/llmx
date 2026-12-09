@@ -3980,25 +3980,35 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_sparse_attention_
 template <int DIM, bool SPARSE>
 __device__ inline void attention_vec_merge(const float* partials, float* O, const int* rows, int n_head, int nsplit, void* tq, float* td, void* ts, int tlevel, const TwinMap* tm,
                                            const float* gate = nullptr, unsigned long long gs = 0, unsigned long long ghs = 0, int major = 0) {
-    __shared__ float sw[kThreads], sl[kThreads];
+    __shared__ float sw[kThreads], sl[kThreads], sm[kThreads];
     const int ch = blockIdx.x, h = ch % n_head, r = SPARSE ? ch / n_head : rows[ch / n_head], lid = threadIdx.x;
     const unsigned long long rh = (unsigned long long)r * n_head + h;
     const float* base = partials + (unsigned long long)ch * nsplit * (DIM + 2);
+    // mi50-qwen4: the parts' maxima staged once (a thread each) and their max read from shared memory, where every thread read them
+    // all from global memory one after another; a max takes the same value in any order.
+    const float mi = lid < nsplit ? base[lid * (DIM + 2)] : -INFINITY;
+    if (lid < nsplit) sm[lid] = mi, sl[lid] = base[lid * (DIM + 2) + 1];
+    __syncthreads();
     float M = -INFINITY;
-    for (int i = 0; i < nsplit; ++i) M = fmaxf(M, base[i * (DIM + 2)]);
-    if (lid < nsplit) {
-        const float mi = base[lid * (DIM + 2)];
-        sw[lid] = isinf(mi) ? 0.0f : expf(mi - M);
-        sl[lid] = base[lid * (DIM + 2) + 1];
-    }
+    for (int i = 0; i < nsplit; ++i) M = fmaxf(M, sm[i]);
+    if (lid < nsplit) sw[lid] = isinf(mi) ? 0.0f : expf(mi - M);
     __syncthreads();
     if (lid >= DIM) return;
     float L = 0.0f, A = 0.0f;
-    for (int i = 0; i < nsplit; ++i) {
-        const float c = sw[i];
-        if (c == 0.0f) continue;
-        L = fmaf(sl[i], c, L);
-        A = fmaf(base[i * (DIM + 2) + 2 + lid], c, A);
+    // Eight parts' values loaded before their products, in the parts' order (the same chain as one part at a time).
+    for (int i0 = 0; i0 < nsplit; i0 += 8) {
+        float x[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) x[k] = base[(i0 + k < nsplit ? i0 + k : nsplit - 1) * (DIM + 2) + 2 + lid];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = i0 + k;
+            if (i >= nsplit) break;
+            const float c = sw[i];
+            if (c == 0.0f) continue;
+            L = fmaf(sl[i], c, L);
+            A = fmaf(x[k], c, A);
+        }
     }
     const float o = SPARSE && !(L > 0.0f) ? 0.0f : A / L;
     if (gate) {
