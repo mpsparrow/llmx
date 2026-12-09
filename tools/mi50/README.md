@@ -152,6 +152,42 @@ level, 12.7k-prompt output 128-129 vs 138-140 (two runs each, order alternated).
 `power_dpm_force_performance_level=high` holds mclk at 1000 MHz but fclk still sits at 1080 (of 1278), and tg128 is still
 bimodal (112 / 121) with it: the slow mode is fclk, which `high` does not pin.
 
+## Overnight 2026-12-08/09 (Ruby, upstream land-20261208, long-context decode; branch `merge-test-1208`)
+
+**Power level.** `vm/pmode.sh`, 4 interleaved rounds of pp512 / tg128 a mode on build79: `auto` 4/4 fast (122.0), `high` 4/4
+fast, plain `manual` 4/4 slow (112.9), manual with fclk pinned (pp_dpm_fclk 7) 1/4 fast, with mclk pinned (pp_dpm_mclk 2) 2/4.
+Entering manual mode puts the card in the slow mode, and fclk / mclk read back at their top levels in both modes, so the
+12-07 note (the slow mode is fclk at 1080) was wrong. `high` stays right for production, though it is not immune: 1 of 3
+tg128 runs in one later `ab.sh` still came out slow. Decode is power-limited: SCLK 1650-1690 MHz at the 178 W cap, not 1800.
+
+**Ruby** (github.com/G0ldd1/ruby-gfx906, v1.1.8, Docker image; own gfx906 engine on llama.cpp's CPU side; the Q8_0 engram table
+via our llmx shard 2 as the split sibling, `vm/ruby/`). Served, same requests (`vm/cmpbench.py`, greedy, 512 tokens, thinking
+off; power level high), Ruby MTP 2 / MTP 1 / llmx build79 draft 3 / draft 1: prose 115-120 / 125.5 / 118-119 / 120, code
+167-175 / 154 / 139-146 / 131, 12.7k prompt 1290-1310 / 1291 / 1263-1403 / 1404, 59k 1200-1218 / - / 1240-1294, 117k
+1172-1191 / - / 1197, output after 117k 135 / - / 109 tok/s. Its verify is cheaper relative to a plain pass (G9_MTP_PROF: verify
+body 9.9 / 12.4 / 14.8 ms at 2 / 3 / 4 rows against 8.2 a plain token; llmx ~12.0 / - / 16.7 by profile sums). It keeps one
+conversation's state (checkpoints in VRAM and host RAM), nothing on disk and no second conversation's KV: not a production
+candidate (the user's must-haves include a prompt cache that survives restarts). Under rocprof Ruby's step-route kernel
+(a last-block counter) balloons and the run drops to 81 tok/s: its kernel profile is not usable.
+
+**Upstream land-20261208 merged** (build79): decode ppl 5.60519, prompt ppl 4096x2 4.73824, drafting identity DM 3; level
+(pp512 1666 vs 1662, tg128 fast 121.6, served prose / code level, prompts +1%). Conflicts kept both: upstream's prompt score
+tile by default and the fork's 64-row kernels under `LLMX_NO_SCORES_TILE` (50k / 107k: 1246-1256 / 1203-1212 tile, 1255-1261 /
+1222-1226 fork); `llmx_rtx_route` first, upstream's one-row `llmx_moe_step_route_j4` under `LLMX_NO_RTX` (level).
+
+**Tried and dropped tonight** (each measured; reverted unless noted):
+- `LLMX_NO_ENTRY` (upstream's stream-first `llmx_hc_mix_q8` for 1 row, `llmx_hc_mix_q8c` for 2-8): tg128 -5% (115.2 vs 121.4);
+  in a 4-row verify q8c is 40.1 us against hcx4's 43.3, but taking it only for verifies would give a row other bits than
+  decode. Kept as a switch (default off).
+- hcx_entry4 loading every row's phase-2 inputs first: 43.38 vs 43.25 us (none). Rows without the branch on N (rows past N
+  redo row 0): same bits, 4 rows 37.3 vs 37.8 us, 2 rows 29.2 vs 24.7, 1 row 26.5 vs 19.0 (hcbench): worse. Stamps (cold, 4
+  rows vs 1): twin phase ends 16.2 vs 9.8 us, low 27.4 vs 14.2, last block 36 vs 18: the per-row low/twin chains in every block.
+- gate_up taking all entries of one expert in a window (`lane_row_m`, same bits): 105 VGPRs and 12.8 KB LDS (from 69 / 3.4 KB),
+  up step 114 vs 75 us at 4 rows, decode slower: L2 already serves the repeats.
+- Draft head vocabulary (served, 2 rounds): 65536 kept 70.8 / 69.6%, full 75.5 / 73.5%, 131072 71.5 / 71.8%; tok/s level within
+  noise (the full head's cost eats its acceptance). Production keeps 65536.
+- delta_step's gated norm for all rows at once (kept, same bits): 37.4 vs 38.3 and 34.6 vs 35.8 us at 4 rows.
+
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 
 | phase ends at (us from the first block's start) | median | last block |
