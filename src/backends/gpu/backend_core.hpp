@@ -2556,7 +2556,7 @@ public:
         const auto build = [&](size_t n) { return hc_q8_fits ? (n == 1 ? kHcMixQ8 : kHcMixQ8C) : hc_build(n, q8, wide); };
         const auto bgrid = [&](size_t n) { return grid(n) + (n == 1 && hc_q8_fits ? gpu_shape::kHcQ8NormBlocks : 0u); };
         // A shape the entry fits mixes every generated row under the entry rule, whatever the rows in the call, so a row's bits never depend on them.
-        const bool entry_rule = fits && q8 && entry_fits(streams, dim, low_rank, inj);
+        const bool entry_rule = fits && q8 && entry_fits(streams, dim, low_rank, inj) && !no_entry_;   // mi50-qwen4: LLMX_NO_ENTRY A/Bs upstream's hc_mix_q8 / hc_mix_q8c
         if (entry_rule && !generated && std::any_of(runs.runs, runs.runs + runs.n, [](const RowRun& r) { return r.extent == 1; })) {
             mix_by_class(out, x, m, streams, dim, low_rank, eps, runs, dtype);
             return;
@@ -7788,7 +7788,8 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     const bool g8w_on_ = !std::getenv("LLMX_NO_G8W");   // mi50-qwen4: prompt sparse attention 8 heads a block, a wave a slot (sparse_attention)
     const bool gdr_l16_ = std::getenv("LLMX_GDR_L16") != nullptr;   // mi50-qwen4: the prompt delta rule at 16 lanes a column (gated_delta_rule)
     const bool scores_p_on_ = !std::getenv("LLMX_NO_SCORES_P");
-    const bool scores_tile_on_ = !std::getenv("LLMX_NO_SCORES_TILE");   // mi50-qwen4: upstream's prompt score tile (select_kv), else the fork's 64-row kernels   // mi50-qwen4: prompt indexer scores, 8 lanes a group (select_kv)
+    const bool scores_tile_on_ = !std::getenv("LLMX_NO_SCORES_TILE");
+    const bool no_entry_ = std::getenv("LLMX_NO_ENTRY") != nullptr;   // mi50-qwen4: hyper-connection mixes without the entry rule (hyper_mix)   // mi50-qwen4: upstream's prompt score tile (select_kv), else the fork's 64-row kernels   // mi50-qwen4: prompt indexer scores, 8 lanes a group (select_kv)
     const bool wide_prompt_on_ = !std::getenv("LLMX_NO_WIDE_PROMPT");   // mi50-qwen4: F32 / BF16 prompt products on the wide tile (prompt_tile)
     const bool sel_stats_ = std::getenv("LLMX_SEL_STATS") != nullptr;   // mi50-qwen4 debug: prompt rows' selection overlap (sparse_attention)
     const bool qsa_prep_on_ = !std::getenv("LLMX_NO_QSA_PREP");   // mi50-qwen4: a QSA layer's norm-ropes and KV write as one launch (qsa_prep)
