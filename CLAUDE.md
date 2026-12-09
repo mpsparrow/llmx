@@ -127,6 +127,10 @@ cycle's depth (`spec::draft_depths`), so `--draft-max` is a cap (`llmx generate`
 | frequency-ranked draft head (`LLMX_DRAFT_RANK` + `LLMX_DRAFT_VOCAB`; `tools/mi50/draft_corpus.py`, `draft_rank.py`): the draft reads the rows of the ids the model writes most, copied once, argmax mapped back (`llmx_map_ids`) | drafts kept 78/63/39 -> 81/65/51%; served code 144 -> 151, output after 12.7k 129 -> 138 |
 | held device copies in a row as one `llmx_copy_list` (`LLMX_NO_COPYLIST`; same bits) | level |
 | lv4: Ruby's v4 layout for the routed stacks (`LLMX_LV4`, opt-in; `kernels/mi50_rbmoe.h`, pack at load, `llmx_rbv_*` step, the K tile / stream on lv4 through `WLv4` / `load_lv4`, bit-identical prompt products) | 4-row verify 16.86 -> 16.02 ms, served code 160 -> 174, tg128 +2.3%, pp512 level |
+| `LLMX_PROFILE=MI50`: this card reports "AMD Radeon Graphics gfx906", so device_profile.hpp's "MI60 / MI50" row never matched; the env takes it by name | pp512 +7%, decode after 100k 99 -> 106.5 (coop selection), served 137k prompts +8% |
+| `LLMX_AUX_F16`: Qwen4's indexer keys (raw + pooled, 640 of 2688 B a token a QSA layer) as f16 | KV capacity 203264 -> 249856 (ubatch 1536), 264192 at 1152 (full 262k); ppl level |
+| lv4 packs in place (4096-row staging) | a tight KV budget no longer leaves stacks in file rows beside lv4 ones (wrong logits) |
+| `LLMX_FIT_REPORT=1`: the fit's memory parts on stderr | diagnosis |
 
 Served (draft 3), official / 12-07 morning (ubatch 512) / 12-07 overnight (ubatch 1536, production since): prose 102.3 / 108.2 /
 118.5, code 123.4 / 134.0 / 144.5, prompts 12.7k 1061 / 1053 / 1383, 50k 928 / 925 / 1299, 107k 807 / 802 / 1233, 171k 705 / 700 /
@@ -161,6 +165,10 @@ Served (draft 3), official / 12-07 morning (ubatch 512) / 12-07 overnight (ubatc
   upstream's hc_mix_q8 / q8c (`LLMX_NO_ENTRY`, -5% plain), the full or 131072-row draft head (level), grouped sparse attention
   for decode rows (`LLMX_SPARSE_DECODE`, slower), the selection's scores held in registers (slower). Ruby (ruby-gfx906): faster
   code drafting (+20%) and long-context decode, but one conversation's cache and nothing on disk.
+
+- **2026-12-09 evening**: candidate selection from a subset-maxima bound (`LLMX_CAND`, same ids, 73 vs 33 us: barrier-bound), coupled
+  drafts (`LLMX_DRAFT_COUPLE`, DICE: lossless, acceptance level at temp 0.8 / top-k 40 / top-p 0.95), rbv_up at 64 VGPRs (two blocks a
+  CU: no change, the block's own chain dominates). Upstream's gains (Q8_0, two cards) did not show on one card.
 
 ## Ideas left (biggest first, all large)
 

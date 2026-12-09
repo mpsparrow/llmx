@@ -271,6 +271,51 @@ code 147.7 -> 169.8 / 132.6 -> 154.8. KV capacity at production's flags 211,200 
 Ruby for reference (greedy): prose 115-120, code 167-175, output after 117k 135: code now level, long-context output still behind.
 
 
+## Upstream nightly 2026-12-09, the MI50 profile, f16 indexer keys (2026-12-09 evening; branch `merge-test-1209`)
+
+**Upstream land-20261208b merged** (merge 410872e5; build101): upstream's own fused QSA prep (`norm_rope_kv_aux`) and gated
+sparse merge replace the fork's `qsa_prep` / `sparse_attention_gated`; its BF16 wide tile replaces the fork's identical one; the
+phased prompt sparse build sits in the G4 branch behind the fork's g8w. Gates: decode ppl 5.60232, drafting identity DM 3; plain
+pp512 / tg128 level (1683 / 124.4 fast mode). Upstream's gains were measured on Q8_0 over two MI50s and do not show on one card.
+
+**The MI50 profile never matched this card** (`LLMX_PROFILE=MI50`): the HIP runtime names it "AMD Radeon Graphics gfx906", and
+device_profile.hpp's row is "MI60 / MI50", so every build ran the default profile (no cooperative selection, default prompt
+rows, tall-tile and stand-in thresholds). With the row taken by name: pp512 1658-1684 -> 1787-1813 (+7%), tg128 level, decode
+after 100k 99.0 -> 106.5 tok/s (selection 1160 -> 317 us a token: upstream's `llmx_kv_index_select_coop`), the same ppl
+(5.60232, prompt 8192 3.95453) and drafting identity. Served (build103 = merge + profile, against candidate2's build100, same-mode
+pairs): short prose / code level, 12.7k prompts 1391 -> 1476, 137k prompts 1183 -> 1279, code after 137k 132-135 -> 142-144 tok/s.
+
+**KV memory** (`LLMX_FIT_REPORT=1` prints the fit's parts): at production's flags weights 22851 MiB, KV + state 6002, drafter KV
+570, embedding / head / drafter 1265, prompt activations 1008 (ubatch 1536), scratch 498, kept 277 (graph execs 128, ranked head
+117) of 32550 free. A QSA layer keeps 2688 bytes a token: K and V 1024 each (f16) and 640 of indexer keys (raw 128 f32 + pooled 32),
+where Ruby keeps pooled f16 keys only. Capacity by ubatch (f32 keys): 1536 203264, 1024 237568, 768 245760, 512 253952; checkpoints
+2 -> 1 adds only 2k now, the ranked head costs 4k. `--ctx-size` does not shrink the position tables (256 MiB, the model's 1M).
+
+**f16 indexer keys** (`LLMX_AUX_F16`): raw and pooled keys as f16. Capacity: ubatch 1536 249856, 1280 260096, **1152 264192**
+(the model's 262144 fits), 1024 254016, 896 274432 (block-granular). Gates: decode ppl 1024 5.60232 (same), 6144 3.94306 ->
+3.94498, 16384 3.42672 -> 3.41571, prompt 8192 3.95453 -> 3.95713, drafting identity, tool calls. Scores kernel at 100k -18%.
+Served against build103 (same-mode pairs): level (prose 121.3 / 121.3, code 170.6 / 174.3, after 137k 148.9 / 146.9 fast).
+Prompt speed by ubatch at 32k: 1536 1452, 1024 1423, 896 1413 tok/s.
+
+**lv4 load bug found and fixed**: the pack needed the stack's size in free memory again; when the KV budget had taken it (a
+per-token perplexity run with f16 keys), 24 down stacks kept the file's rows beside lv4 gate/up and the logits were wrong (ppl
+460718). lv4 keeps each 64-row group in its file bytes, so the pack now runs in place through a 4096-row staging copy.
+
+**Tried tonight, not kept on by default**:
+- `llmx_kv_index_select_cand` (`LLMX_CAND`; TokenSpeed PR 3850's bound from subset maxima, then radix over the short list):
+  the same ids (decode ppl 6144 3.94306 both), but 73 us a 100k row against the cooperative selection's 33: one block a row is
+  barrier-bound on gfx906 (~50 block barriers).
+- Coupled drafts (`LLMX_DRAFT_COUPLE`, DICE arXiv 2611.27891: the draft drawn with the uniform the verify row will take):
+  lossless (temp 0.8 text identical off / argmax / coupled over 3 seeds); kept at positions 1-3: seed 7 75/61/47% argmax vs
+  77/62/45% coupled, seed 23 87/74/54 vs 88/72/53: level. At top-k 40 / top-p 0.95 the sampled token is mostly the argmax.
+- rbv_up at 64 VGPRs (two 512-thread blocks a CU, so 72 blocks in one round): 32.0 vs 32.1 us, no change; the step is the
+  block's own stage -> load -> dot -> store chain, not residency. MonoMoE (arXiv 2609.04244) reaches 21% of H200 bandwidth at B=1;
+  ours is ~34% of the MI50's.
+- The fork's indexer kernels marked positional (kept): tg128 at 32k 113.0 / 112.9 and 104.4 / 105.0, level.
+
+Decode budget at 100k (build105, a token): hcx_entry 1378 us (77 launches), Q8_0 rows 2010, routed MoE 2285, head 601, route
+548, GDN 515, sparse attention 650, selection 325, scores 322; wall - kernels ~950 us.
+
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 
 | phase ends at (us from the first block's start) | median | last block |
