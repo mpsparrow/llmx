@@ -272,23 +272,15 @@ __device__ inline void hcx(const HcEntry& a, unsigned pf) {
     grid_sync64((unsigned long long*)(P + kPBar) + BUILD, NB, wave);
     HCX_STAMP(3);
     // ---- each row's roots, low and its twin, inject gates; x written back by the groups' first blocks.
-    // Every row's partials and squares are loaded before the first row's math (a row past N reloads row 0's), so the rows' L2 round
-    // trips overlap instead of chaining one row after another; each row's arithmetic is unchanged.
-    float pda[C][kNG], ssa[C][kNG];
-#pragma unroll
-    for (unsigned c = 0; c < C; ++c) {
-        const float* R0 = PR + (c < N ? c : 0u) * kRow;
-#pragma unroll
-        for (unsigned g = 0; g < kNG; ++g) pda[c][g] = R0[kRDown + g * kL + t];
-#pragma unroll
-        for (unsigned g = 0; g < kNG; ++g) ssa[c][g] = R0[kRSs + g];
-    }
 #pragma unroll
     for (unsigned c = 0; c < C; ++c) {
         if (c >= N) break;
         const float* R0 = PR + c * kRow;
-        const float* pd = pda[c];
-        const float* ss = ssa[c];
+        float pd[kNG], ss[kNG];
+#pragma unroll
+        for (unsigned g = 0; g < kNG; ++g) pd[g] = R0[kRDown + g * kL + t];
+#pragma unroll
+        for (unsigned g = 0; g < kNG; ++g) ss[g] = R0[kRSs + g];
         float rrv[kH];
 #pragma unroll
         for (unsigned h = 0; h < kH; ++h) rrv[h] = 1.0f / sqrtf((ss[2 * h] + ss[2 * h + 1]) / (float)kE + a.eps);
@@ -341,30 +333,19 @@ __device__ inline void hcx(const HcEntry& a, unsigned pf) {
         old = __shfl(old, 0, 64);
         if (old != kUArrive - 1) continue;
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        // Every row's gates and x first (a row past N reloads row 0's), then each row's mix.
-        float gsa[C][kH], xsa[C][kH], ws[kH];
-        {
-            const unsigned d = ch * kUChunk + (lane < kUChunk ? lane : 0u);
-#pragma unroll
-            for (unsigned c = 0; c < C; ++c) {
-                const unsigned cc = c < N ? c : 0u;
-                const float* R0 = PR + cc * kRow;
-#pragma unroll
-                for (unsigned s = 0; s < kH; ++s) {
-                    gsa[c][s] = R0[kRGate + s * kE + d];
-                    xsa[c][s] = a.blk ? R0[kRXs + s * kE + d] : a.x[(unsigned long long)cc * kR + s * kE + d];
-                }
-            }
-#pragma unroll
-            for (unsigned s = 0; s < kH; ++s) ws[s] = a.nw[s * kE + d];
-        }
 #pragma unroll
         for (unsigned c = 0; c < C; ++c) {
             if (c >= N) break;
             if (lane < kUChunk) {
+                const float* R0 = PR + c * kRow;
                 const unsigned d = ch * kUChunk + lane;
-                const float* gs = gsa[c];
-                const float* xs = xsa[c];
+                float gs[kH], xs[kH], ws[kH];
+#pragma unroll
+                for (unsigned s = 0; s < kH; ++s) {
+                    gs[s] = R0[kRGate + s * kE + d];
+                    xs[s] = a.blk ? R0[kRXs + s * kE + d] : a.x[(unsigned long long)c * kR + s * kE + d];
+                    ws[s] = a.nw[s * kE + d];
+                }
                 float sum = 0.0f;
 #pragma unroll
                 for (unsigned s = 0; s < kH; ++s) sum = fmaf(xs[s] * (rr[c][s] * ws[s]), sigm(gs[s]), sum);
