@@ -4656,14 +4656,15 @@ public:
                 const unsigned phist = u32(v.length + part);
                 // mi50-qwen4: LLMX_NO_SCORES_TILE keeps the fork's prompt kernels (64 rows a launch, kernels/f32.gpu, llmx_kv_index_scores_p /
                 // llmx_kv_index_scores16), the same bits, in place of upstream's tile.
-                const bool fork = !scores_tile_on_ && prows >= 16 && heads * dim <= 512 && kernels_[kKvIndexScores16] && scores16_on_;
+                // mi50-qwen4: below a tile of rows (decode, a verify window) the fork's kernels from LLMX_SCORES16_MIN rows (default 16: none).
+                const bool fork = (!scores_tile_on_ || prows < kScoreTileRows) && prows >= scores16_min_ && heads * dim <= 512 && kernels_[kKvIndexScores16] && scores16_on_;
                 if (count && fork) {
                     for (size_t r0 = 0; r0 < prows; r0 += kSelectRows) {
                         const size_t nr = std::min<size_t>(kSelectRows, prows - r0);
                         const float* qr = qp + r0 * width;
                         float* sr = sc + r0 * count;
                         const unsigned hist = phist + u32(r0);
-                        if (nr >= 16) {
+                        if (nr >= scores16_min_) {
                             const Args s16(qr, aux, sr, blocks, hist, groups, heads, dim, compression, bt, block_floats, rows_floats, scale, skip, u32(nr));
                             if (dim == 128 && heads <= 4 && dev_.caps.subgroup_size == 64 && kernels_[kKvIndexScoresP] && scores_p_on_)
                                 launch(kKvIndexScoresP, u32((count + 63) / 64), 1, s16);
@@ -7796,7 +7797,8 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     const bool scores_p_on_ = !std::getenv("LLMX_NO_SCORES_P");
     const bool scores_tile_on_ = !std::getenv("LLMX_NO_SCORES_TILE");
     const bool no_entry_ = std::getenv("LLMX_NO_ENTRY") != nullptr;
-    const bool select1k_on_ = !std::getenv("LLMX_NO_SELECT1K");   // mi50-qwen4: the indexer selection of a few rows in one launch (select_kv)   // mi50-qwen4: hyper-connection mixes without the entry rule (hyper_mix)   // mi50-qwen4: upstream's prompt score tile (select_kv), else the fork's 64-row kernels   // mi50-qwen4: prompt indexer scores, 8 lanes a group (select_kv)
+    const bool select1k_on_ = !std::getenv("LLMX_NO_SELECT1K");
+    const size_t scores16_min_ = [] { const char* e = std::getenv("LLMX_SCORES16_MIN"); const size_t n = e ? std::strtoul(e, nullptr, 10) : 16; return n < 1 ? size_t(1) : n; }();   // mi50-qwen4: the fewest rows the fork's score kernels take   // mi50-qwen4: the indexer selection of a few rows in one launch (select_kv)   // mi50-qwen4: hyper-connection mixes without the entry rule (hyper_mix)   // mi50-qwen4: upstream's prompt score tile (select_kv), else the fork's 64-row kernels   // mi50-qwen4: prompt indexer scores, 8 lanes a group (select_kv)
     const bool wide_prompt_on_ = !std::getenv("LLMX_NO_WIDE_PROMPT");   // mi50-qwen4: F32 / BF16 prompt products on the wide tile (prompt_tile)
     const bool sel_stats_ = std::getenv("LLMX_SEL_STATS") != nullptr;   // mi50-qwen4 debug: prompt rows' selection overlap (sparse_attention)
     const bool qsa_prep_on_ = !std::getenv("LLMX_NO_QSA_PREP");   // mi50-qwen4: a QSA layer's norm-ropes and KV write as one launch (qsa_prep)
