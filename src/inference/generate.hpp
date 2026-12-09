@@ -10,6 +10,7 @@
 #include "tokenizer/tokenizer.hpp"
 #include "inference/sampler.hpp"
 #include "inference/spec.hpp"
+#include "inference/draft_couple.hpp"
 
 // Generation driven over the model and tokenizer, one sampled token a step, or with drafts several a verify (docs/SPECULATIVE.md, section 3).
 
@@ -100,6 +101,7 @@ inline std::vector<uint32_t> generate(infer::Model& model, bpe::Tokenizer& tok,
                     k = drafting->proposer->fit(spec::paid_depth(record.proposer, drafting->times, k), room);
                     priced = k > 0;
                     on_device = k && drafting->proposer->feeds_verify();
+                    if (k) couple_drafts(gp, rng, k);   // mi50-qwen4: LLMX_DRAFT_COUPLE
                     if (k && !on_device) drafting->proposer->draft(nullptr, history, k, drafts, drafting->images);
                 }
                 // A draft past the vocabulary, and those after it, are not fed: the verify needs nothing a decode does not.

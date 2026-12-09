@@ -991,7 +991,7 @@ inline std::string Model::host_identity() const {
             bool auxiliary = false;
             for (size_t l = 0; l < st->layers(); ++l) auxiliary |= st->auxiliary_width(l) != 0;
             if (auxiliary) {
-                s += "; auxiliary f32 widths";
+                s += backend::aux_elem_bytes() == 2 ? "; auxiliary f16 widths" : "; auxiliary f32 widths";
                 for (size_t l = 0; l < st->layers(); ++l) s += " " + std::to_string(st->auxiliary_width(l));
                 s += "; pooled every";
                 for (size_t l = 0; l < st->layers(); ++l) s += " " + std::to_string(st->auxiliary_pool(l));

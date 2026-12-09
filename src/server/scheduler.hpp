@@ -27,6 +27,7 @@
 #include "core/cpus.hpp"
 #include "core/host_memory.hpp"
 #include "core/job_threads.hpp"
+#include "inference/draft_couple.hpp"
 #include "inference/logprobs.hpp"
 #include "inference/sampler.hpp"
 #include "inference/spec.hpp"
@@ -1978,6 +1979,13 @@ private:
         // A draft is an optimisation: one that fails costs its pass the proposer's drafts and no request.
         // A chain on the head's devices goes to the head stage's thread where it has one, its requests sitting the pass out; elsewhere it runs here, holding every stage for a proposer that runs on others' devices too.
         bool failed = false, queued = false;
+        // mi50-qwen4: a lone request's chain draws its drafts with the uniforms its verify rows take (LLMX_DRAFT_COUPLE, infer::couple_drafts).
+        if (chains == 1) {
+            for (size_t i = 0; i < askers_.size(); ++i)
+                if (takes_[i] && chained_[i]) infer::couple_drafts(askers_[i]->params_, askers_[i]->rng_, takes_[i]);
+        } else if (chains) {
+            infer::uncouple_drafts();
+        }
         if (chains) {
             const Clock::time_point start = Clock::now();
             try {

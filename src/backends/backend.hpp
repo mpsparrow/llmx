@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstddef>
 #include <stdexcept>
 #include <memory>
@@ -20,6 +21,13 @@
 namespace format { class FileReader; }
 
 namespace backend {
+
+// mi50-qwen4: LLMX_AUX_F16 keeps the KV's auxiliary rows (Qwen4's indexer keys, raw and pooled) as f16 instead of f32, halving them; the GPU
+// backend alone reads and writes that form.
+inline size_t aux_elem_bytes() {
+    static const size_t b = std::getenv("LLMX_AUX_F16") ? 2 : 4;
+    return b;
+}
 
 // Storage owned by the backend that allocated it.
 // Models pass buffer handles to compute ops; host-visible results can be read after retirement.
@@ -1173,6 +1181,12 @@ public:
         lacks(Op::argmax_rows);
     }
     // mi50-qwen4: ids[r] = map[ids[r]] where below `n`, else `none`, and `none` where `after` (when given) holds `none` or more; false where the backend lacks it.
+    // mi50-qwen4: one row of a ranked draft head drawn as the sampler draws with uniform u (blocks::draft_head, LLMX_DRAFT_COUPLE): the
+    // drawn row's index into `next`; false where the backend has no such draw (the caller takes the argmax).
+    virtual bool draft_sample(Slice next, CSlice logits, size_t n, float temp, int top_k, float top_p, float u, CSlice map) {
+        (void)next; (void)logits; (void)n; (void)temp; (void)top_k; (void)top_p; (void)u; (void)map;
+        return false;
+    }
     virtual bool map_ids(Slice ids, CSlice map, size_t rows, size_t n, size_t none, CSlice after) {
         (void)ids; (void)map; (void)rows; (void)n; (void)none; (void)after;
         return false;

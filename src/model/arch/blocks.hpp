@@ -1,4 +1,5 @@
 #pragma once
+#include "inference/draft_couple.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -115,6 +116,14 @@ inline void draft_head(const DraftStep& s, const Weight& output, backend::CSlice
             w.data = {r->rows.get(), 0};
             s.b.matmul_logits(w, x, s.logits, nin, r->n, s.rows, s.runs, s.dtype);
             s.b.argmax_rows(s.next, s.logits, s.rows, r->n);
+            // The draft is the last row's (a chain's first step reads every row the verify kept): coupled, it is drawn over the argmax.
+            if (draft_couple_wanted() && s.rows >= 1) {
+                DraftCouple& c = draft_couple();
+                std::lock_guard<std::mutex> lock(c.m);
+                if (c.on && c.next < c.u.size())
+                    s.b.draft_sample({s.next.buffer, s.next.offset + (s.rows - 1)}, {s.logits.buffer, s.logits.offset + (s.rows - 1) * r->n}, r->n, c.temp, c.top_k, c.top_p,
+                                     c.u[c.next++], {r->map.get(), 0});
+            }
             if (s.b.map_ids(s.next, {r->map.get(), 0}, s.rows, r->n, output.nout, s.id)) return;
             throw std::runtime_error("inference: LLMX_DRAFT_RANK on a backend that cannot map draft ids");
         }

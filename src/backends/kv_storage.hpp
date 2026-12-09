@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -48,7 +49,7 @@ public:
     // Those rows follow from the tokens' rows and their positions, so whatever moves a token's position later must drop or recompute them; nothing does today.
     size_t auxiliary_pool(size_t layer) const { return aux_pools_.at(layer).tokens; }
     size_t auxiliary_pool_width(size_t layer) const { return aux_pools_.at(layer).width; }
-    size_t auxiliary_rows_bytes(size_t layer) const { return size_mul(size_mul(bt_, aux_widths_.at(layer)), sizeof(float)); }
+    size_t auxiliary_rows_bytes(size_t layer) const { return size_mul(size_mul(bt_, aux_widths_.at(layer)), aux_elem_bytes()); }
     size_t total_block_bytes() const { return total_block_bytes_; }
     bool backed(size_t id) const { return id < backed_; }
     const BufferPtr& k_buffer(size_t layer) const { return k_[layer]; }
@@ -123,6 +124,7 @@ public:
     void write_aux(size_t layer, const KVView* views, size_t n_views, CSlice auxiliary) {
         const size_t width = aux_widths_.at(layer);
         if (!width) return;
+        if (aux_elem_bytes() != sizeof(float)) fail("f16 auxiliary rows are written by the backend's own kernel (LLMX_AUX_F16)");
         size_t row0 = 0;
         const size_t row_bytes = size_mul(width, sizeof(float));
         for (size_t vi = 0; vi < n_views; ++vi) {
@@ -177,7 +179,7 @@ protected:
             aux_pools_[l] = auxiliary_pools.empty() ? AuxiliaryPool{} : auxiliary_pools[l];
             const AuxiliaryPool& pool = aux_pools_[l];
             if (!pool.tokens != !pool.width || (pool.tokens && block_tokens % pool.tokens)) fail("an auxiliary pool needs rows of some width and a block of whole groups");
-            auxblock_[l] = size_mul(size_add(size_mul(block_tokens, aux_widths_[l]), pool.tokens ? size_mul(block_tokens / pool.tokens, pool.width) : 0), sizeof(float));
+            auxblock_[l] = size_mul(size_add(size_mul(block_tokens, aux_widths_[l]), pool.tokens ? size_mul(block_tokens / pool.tokens, pool.width) : 0), aux_elem_bytes());
             total = size_add(total, auxblock_[l]);
         }
         // A layer of no heads holds pooled rows alone.

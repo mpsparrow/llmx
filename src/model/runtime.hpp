@@ -456,7 +456,7 @@ inline size_t kv_tokens(const ModelPlan& plan, const ModelOptions& options) {
 inline size_t kv_bytes_per_position(backend::KVShape shape, const ModelOptions& options, size_t auxiliary = 0) {
     return backend::size_add(backend::size_mul(backend::size_mul(shape.heads, shape.dim),
                              backend::kv_elem_bytes(options.kv_k) + backend::kv_elem_bytes(options.kv_v)),
-                             backend::size_mul(auxiliary, sizeof(float)));
+                             backend::size_mul(auxiliary, backend::aux_elem_bytes()));
 }
 inline size_t kv_bytes_per_position(const ModelPlan& plan, const ModelOptions& options, size_t auxiliary = 0) {
     return kv_bytes_per_position(backend::KVShape{plan.kv_heads, plan.head_dim}, options, auxiliary);
@@ -565,7 +565,7 @@ public:
             }
             entries_ = entries_ || layer.cache == Cache::entries;
             if (layer.cache == Cache::entries) entries_headroom_ = entries_headroom_ ? std::min(entries_headroom_, layer.headroom) : layer.headroom;
-            kv_aux_ = backend::size_add(kv_aux_, backend::size_mul(layer.kv_aux_floats(), sizeof(float)));
+            kv_aux_ = backend::size_add(kv_aux_, backend::size_mul(layer.kv_aux_floats(), backend::aux_elem_bytes()));
             if (!layer.token_history) continue;
             // Several layers may read the history, one tail a sequence, so they agree on its width and padding (docs/DEEPSEEK4.md, section 4.3).
             if ((token_width_ && (layer.token_history != token_width_ || layer.token_padding != token_padding_)) || !keeps_slot(layer) ||
@@ -575,7 +575,7 @@ public:
             token_padding_ = layer.token_padding;
         }
         if (plan_.drafter)
-            kv_aux_ = backend::size_add(kv_aux_, backend::size_mul(backend::size_mul(plan_.drafter->kv_aux_floats(), sizeof(float)), plan_.draft_kv_layers));
+            kv_aux_ = backend::size_add(kv_aux_, backend::size_mul(backend::size_mul(plan_.drafter->kv_aux_floats(), backend::aux_elem_bytes()), plan_.draft_kv_layers));
         for (size_t i = 0; i < plan_.carried.size(); ++i)
             if (!plan_.carried[i].slot || plan_.carried[i].slot >= plan_.slots.size() || (i && plan_.carried[i].slot <= plan_.carried[i - 1].slot) ||
                 plan_.carried[i].from < 0 || plan_.carried[i].from > (int)plan_.layers.size())
@@ -749,7 +749,7 @@ public:
                 if (a.kv_local[(size_t)s] < 0) {
                     a.kv_local[(size_t)s] = a.kv_layers++;
                     appends_[(size_t)l] = true;
-                    kv_aux_ = backend::size_add(kv_aux_, backend::size_mul(plan_.layers[(size_t)s].kv_aux_floats(), sizeof(float)));
+                    kv_aux_ = backend::size_add(kv_aux_, backend::size_mul(plan_.layers[(size_t)s].kv_aux_floats(), backend::aux_elem_bytes()));
                 }
                 a.kv_local[(size_t)l] = a.kv_local[(size_t)s];
             }

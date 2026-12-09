@@ -1147,7 +1147,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_norm_rope_kv_aux(
     float* iq, int n_head_iq, int iq_dim, const float* iq_w,
     int dim, int half, float eps, const float* cos, const float* sin, const unsigned* pos,
     void* kc, void* vc, const int* blocks, const int* slots, int bt, int k_half, int v_half,
-    float* aux_dst, const float* aux_src, unsigned long long aux_block_floats, int aux_width) {
+    void* aux_dst, const float* aux_src, unsigned long long aux_block_floats, int aux_width, int aux_half) {
     __shared__ float lds[kThreads];
     __shared__ float hs[kThreads];
     __shared__ float os[kThreads];
@@ -1176,8 +1176,11 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_norm_rope_kv_aux(
             kv_store(kc, out, os[t], k_half);
             kv_store(vc, out, vt, v_half);
         }
-        if (kh == 0 && aux_width > 0 && t < aux_width)
-            aux_dst[(unsigned long long)blk * aux_block_floats + (unsigned long long)slot * aux_width + t] = ax;
+        if (kh == 0 && aux_width > 0 && t < aux_width) {
+            const unsigned long long at = (unsigned long long)blk * aux_block_floats + (unsigned long long)slot * aux_width + t;   // elements (mi50-qwen4: f16 under LLMX_AUX_F16)
+            if (aux_half) ((__half*)aux_dst)[at] = __float2half_rn(ax);
+            else ((float*)aux_dst)[at] = ax;
+        }
         return;
     }
     const int ih = kh - n_head_kv;
@@ -6907,16 +6910,24 @@ extern "C" __global__ void llmx_moe_group(const unsigned* ids, unsigned* tab, un
 
 // A block a complete group first + blockIdx.x from position `skip` (KVView::first): its raw rows summed times 1 / compression, RMS-normed against w, the first 2 * half values rotated at the group's position, into its pooled row.
 // With `streams` positions a group (GroupPositions) a pair turns at the one its stream names, counted from group `base`, else at the group's first token; the row sits in the slot its last token falls in (pooled_slot).
-extern "C" __global__ void llmx_kv_index_pool(float* aux, const float* w, const float* cs, const float* sn, const int* blocks, const unsigned* gpos, const unsigned char* of,
+// mi50-qwen4: a KV write's auxiliary rows as f16 (LLMX_AUX_F16; BlockKVStorage::write_aux's places): a block a row, a thread a value.
+extern "C" __global__ void llmx_aux_write16(__half* dst, const float* src, const int* blocks, const int* slots, unsigned long long block_elems, unsigned width) {
+    const unsigned r = blockIdx.x;
+    for (unsigned t = threadIdx.x; t < width; t += blockDim.x)
+        dst[(unsigned long long)blocks[r] * block_elems + (unsigned long long)slots[r] * width + t] = __float2half_rn(src[(unsigned long long)r * width + t]);
+}
+// mi50-qwen4: `aux16` reads and writes f16 rows (LLMX_AUX_F16); block_floats and rows_floats then count halves.
+__device__ __forceinline__ float aux_get(const void* aux, unsigned long long i, int aux16) { return aux16 ? __half2float(((const __half*)aux)[i]) : ((const float*)aux)[i]; }
+extern "C" __global__ void llmx_kv_index_pool(void* aux, const float* w, const float* cs, const float* sn, const int* blocks, const unsigned* gpos, const unsigned char* of,
                                               unsigned first, unsigned base, unsigned dim, unsigned half, unsigned compression, unsigned bt, unsigned long long block_floats,
-                                              unsigned rows_floats, float eps, unsigned streams, unsigned skip) {
+                                              unsigned rows_floats, float eps, unsigned streams, unsigned skip, int aux16) {
     __shared__ float lds[kThreads], vals[kThreads];
     const unsigned g = first + blockIdx.x, t = threadIdx.x, start = skip + g * compression, slot = (start + compression - 1u) / compression * compression;
     float v = 0.0f;
     if (t < dim) {
         for (unsigned i = 0; i < compression; ++i) {
             const unsigned tok = start + i;
-            v += aux[(unsigned long long)blocks[tok / bt] * block_floats + (unsigned long long)(tok % bt) * dim + t];
+            v += aux_get(aux, (unsigned long long)blocks[tok / bt] * block_floats + (unsigned long long)(tok % bt) * dim + t, aux16);
         }
         v *= 1.0f / (float)compression;
     }
@@ -6933,21 +6944,23 @@ extern "C" __global__ void llmx_kv_index_pool(float* aux, const float* w, const 
         const float c = cs[ri], s = sn[ri], a = vals[i], b = vals[i + half];
         out = t < half ? a * c - b * s : b * c + a * s;
     }
-    aux[(unsigned long long)blocks[slot / bt] * block_floats + rows_floats + (unsigned long long)((slot % bt) / compression) * dim + t] = out;
+    const unsigned long long at = (unsigned long long)blocks[slot / bt] * block_floats + rows_floats + (unsigned long long)((slot % bt) / compression) * dim + t;
+    if (aux16) ((__half*)aux)[at] = __float2half_rn(out);
+    else ((float*)aux)[at] = out;
 }
 
 // A block scores eight groups of one tile for one query row, 32 lanes a group, each head's dot in slot order then a butterfly, a NaN dot kept as the CPU keeps it.
 // Row r sees the groups of its hist + r + 1 positions counted from `skip`, its scores a row of `stride` apart.
-extern "C" __global__ void llmx_kv_index_scores(const float* q, const float* aux, float* scores, const int* blocks, unsigned hist, unsigned stride, unsigned heads, unsigned dim,
-                                                unsigned compression, unsigned bt, unsigned long long block_floats, unsigned rows_floats, float scale, unsigned skip) {
+extern "C" __global__ void llmx_kv_index_scores(const float* q, const void* aux, float* scores, const int* blocks, unsigned hist, unsigned stride, unsigned heads, unsigned dim,
+                                                unsigned compression, unsigned bt, unsigned long long block_floats, unsigned rows_floats, float scale, unsigned skip, int aux16) {
     const unsigned r = blockIdx.y, lane = threadIdx.x & 31u, g = blockIdx.x * 8u + (threadIdx.x >> 5), visible = hist + r + 1u;
     if (visible <= skip || g >= (visible - skip) / compression) return;
     const unsigned t0 = (skip + g * compression + compression - 1u) / compression * compression;
-    const float* key = aux + (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim;
+    const unsigned long long key = (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim;
     const float* qr = q + (unsigned long long)r * heads * dim;
     float k[8];
 #pragma unroll
-    for (unsigned c = 0; c < 8u; ++c) k[c] = lane + 32u * c < dim ? key[lane + 32u * c] : 0.0f;
+    for (unsigned c = 0; c < 8u; ++c) k[c] = lane + 32u * c < dim ? aux_get(aux, key + lane + 32u * c, aux16) : 0.0f;
     float score = 0.0f;
     for (unsigned h = 0; h < heads; ++h) {
         float s = 0.0f;
@@ -6964,9 +6977,9 @@ extern "C" __global__ void llmx_kv_index_scores(const float* q, const float* aux
 // and the block stages the rows' queries 16 at a time in shared memory, so a key is read once for all the rows, and each query
 // value read from shared memory feeds the team's 4 groups. Every (row, group) score is the per-row kernel's (the lane's chain in
 // slot order, the butterfly, the heads in order), so the same bits, where each row's block read every key again.
-extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores16(const float* q, const float* aux, float* scores, const int* blocks, unsigned hist, unsigned stride, unsigned heads,
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores16(const float* q, const void* aux, float* scores, const int* blocks, unsigned hist, unsigned stride, unsigned heads,
                                                   unsigned dim, unsigned compression, unsigned bt, unsigned long long block_floats, unsigned rows_floats, float scale,
-                                                  unsigned skip, unsigned rows) {
+                                                  unsigned skip, unsigned rows, int aux16) {
     constexpr unsigned GT = 4;   // groups a team
     __shared__ float qs[16 * 512];
     const unsigned lane = threadIdx.x & 31u, team = threadIdx.x >> 5;
@@ -6979,9 +6992,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores16(co
         const unsigned g = blockIdx.x * (8u * GT) + team + 8u * it;
         if (g < most) {
             const unsigned t0 = (skip + g * compression + compression - 1u) / compression * compression;
-            const float* key = aux + (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim;
+            const unsigned long long key = (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim;
 #pragma unroll
-            for (unsigned c = 0; c < 8u; ++c) k[it][c] = lane + 32u * c < dim ? key[lane + 32u * c] : 0.0f;
+            for (unsigned c = 0; c < 8u; ++c) k[it][c] = lane + 32u * c < dim ? aux_get(aux, key + lane + 32u * c, aux16) : 0.0f;
         } else {
 #pragma unroll
             for (unsigned c = 0; c < 8u; ++c) k[it][c] = 0.0f;
@@ -7029,9 +7042,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores16(co
 // mi50-qwen4: a prompt call's indexer scores (dim 128, at most 4 heads), up to 64 rows and 64 groups a block: 8 lanes a group, a lane
 // 16 contiguous key dimensions of 2 groups in registers, the queries staged 16 rows at a time; a head's dot is a lane's 16-term chain
 // and 3 in-row exchanges (where the per-row kernel takes 4 terms and 5 exchanges a lane). Prompt bits differ from the per-row kernel's.
-extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_p(const float* q, const float* aux, float* scores, const int* blocks, unsigned hist, unsigned stride,
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_p(const float* q, const void* aux, float* scores, const int* blocks, unsigned hist, unsigned stride,
                                                                             unsigned heads, unsigned dim, unsigned compression, unsigned bt, unsigned long long block_floats,
-                                                                            unsigned rows_floats, float scale, unsigned skip, unsigned rows) {
+                                                                            unsigned rows_floats, float scale, unsigned skip, unsigned rows, int aux16) {
     __shared__ __attribute__((aligned(16))) float qs[16 * 512];
     const unsigned p = threadIdx.x & 7u, sub = (threadIdx.x >> 3) & 3u, team = threadIdx.x >> 5;
     const unsigned w = heads * 128u;
@@ -7045,11 +7058,25 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_p(co
         gs[it] = g;
         if (g < most) {
             const unsigned t0 = (skip + g * compression + compression - 1u) / compression * compression;
-            const float* key = aux + (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * 128u + p * 16u;
+            const unsigned long long key = (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * 128u + p * 16u;
+            if (aux16) {
+                // 16 halves as two 16-byte loads
 #pragma unroll
-            for (unsigned c = 0; c < 16u; c += 4u) {
-                const float4 f = *(const float4*)(key + c);
-                k[it][c] = f.x, k[it][c + 1] = f.y, k[it][c + 2] = f.z, k[it][c + 3] = f.w;
+                for (unsigned c = 0; c < 16u; c += 8u) {
+                    const uint4 w = *(const uint4*)((const __half*)aux + key + c);
+                    const unsigned ws[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+                    for (unsigned e = 0; e < 4u; ++e) {
+                        k[it][c + 2u * e] = __half2float(__ushort_as_half((unsigned short)(ws[e] & 0xffffu)));
+                        k[it][c + 2u * e + 1u] = __half2float(__ushort_as_half((unsigned short)(ws[e] >> 16)));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (unsigned c = 0; c < 16u; c += 4u) {
+                    const float4 f = *(const float4*)((const float*)aux + key + c);
+                    k[it][c] = f.x, k[it][c + 1] = f.y, k[it][c + 2] = f.z, k[it][c + 3] = f.w;
+                }
             }
         } else {
 #pragma unroll
@@ -7091,9 +7118,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_p(co
 
 // The scores of a tile of 32 rows by 32 groups a block for dim up to 128, in the row kernel's bits: each head's dot as 32 chains (slot l over l + 32c) then lane 0's butterfly, done as a pairwise sum in bit-reversed slot order.
 // Shared memory holds each group's and row's 32 slots as runs of 4 floats, zero past dim, so a missing product adds +0 and a chain keeps its bits; a thread keeps 4 rows of one group.
-extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_tile(const float* q, const float* aux, float* scores, const int* blocks, unsigned hist, unsigned stride,
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_tile(const float* q, const void* aux, float* scores, const int* blocks, unsigned hist, unsigned stride,
                                                                                     unsigned heads, unsigned dim, unsigned compression, unsigned bt, unsigned long long block_floats,
-                                                                                    unsigned rows_floats, float scale, unsigned skip, unsigned nrows) {
+                                                                                    unsigned rows_floats, float scale, unsigned skip, unsigned nrows, int aux16) {
     constexpr unsigned C = 4u, TG = 32u, TR = 32u;
     __shared__ float ks[TG * 32u * C], qs[TR * 32u * C];
     const unsigned tid = threadIdx.x, gl = tid & 31u, slot = tid >> 5, g0 = blockIdx.x * TG, r0 = blockIdx.y * TR, rn = nrows - r0 < TR ? nrows - r0 : TR;
@@ -7104,7 +7131,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_tile
         float v = 0.0f;
         if (g < live && j < dim) {
             const unsigned t0 = (skip + g * compression + compression - 1u) / compression * compression;
-            v = aux[(unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim + j];
+            v = aux_get(aux, (unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim + j, aux16);
         }
         ks[(gg * 32u + ((j & 31u) ^ (gg & 7u))) * C + (j >> 5)] = v;
     }
@@ -7386,11 +7413,9 @@ __device__ inline unsigned scan1k(unsigned v, unsigned* ws) {
     __syncthreads();
     return r;
 }
-extern "C" __global__ void __launch_bounds__(1024) llmx_kv_index_select1k(const float* scores, unsigned* ids, unsigned hist, unsigned groups, unsigned compression, unsigned budget,
-                                                                        unsigned stride, unsigned skip) {
+__device__ void select1k_row(const float* scores, unsigned* ids, unsigned hist, unsigned groups, unsigned compression, unsigned budget, unsigned stride, unsigned skip,
+                             unsigned* bins, unsigned* ws, unsigned& found_prefix, unsigned& found_mask, unsigned& found_rank) {
     constexpr unsigned T = 1024;
-    __shared__ unsigned bins[2048], ws[32];
-    __shared__ unsigned found_prefix, found_mask, found_rank;
     const unsigned r = blockIdx.x, lid = threadIdx.x, visible = hist + r + 1u, count = visible > skip ? (visible - skip) / compression : 0u;
     const unsigned take = min(count, budget / compression);
     const float* sc = scores + (unsigned long long)r * groups;
@@ -7467,6 +7492,168 @@ extern "C" __global__ void __launch_bounds__(1024) llmx_kv_index_select1k(const 
         }
         if (!on) continue;
         const unsigned slot = emitted++;
+        for (unsigned t = 0; t < compression; ++t) out[slot * compression + t] = skip + i * compression + t;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) llmx_kv_index_select1k(const float* scores, unsigned* ids, unsigned hist, unsigned groups, unsigned compression, unsigned budget,
+                                                                        unsigned stride, unsigned skip) {
+    __shared__ unsigned bins[2048], ws[32];
+    __shared__ unsigned found_prefix, found_mask, found_rank;
+    select1k_row(scores, ids, hist, groups, compression, budget, stride, skip, bins, ws, found_prefix, found_mask, found_rank);
+}
+
+// mi50-qwen4: select1k's ids from a short list (TokenSpeed's candidate select, PR 3850): the scores' maxima over 1024 interleaved subsets
+// (a thread's every 1024th group) give, at their take-th largest, a value at most the take-th largest score, as take distinct groups hold
+// scores at least that high; the groups at or above it are compacted in group order into shared memory (each thread its contiguous run,
+// one scan), select1k's three radix passes run over that list, and select1k's emission rule takes its groups. Every group a row emits is
+// in the list, and the list holds every score above and equal to the threshold, so the ids are select1k's. A list past kCand entries, or a
+// take past 1024, runs select1k's own passes over the whole row.
+constexpr unsigned kCand = 4096;
+extern "C" __global__ void __launch_bounds__(1024) llmx_kv_index_select_cand(const float* scores, unsigned* ids, unsigned hist, unsigned groups, unsigned compression, unsigned budget,
+                                                                           unsigned stride, unsigned skip) {
+    constexpr unsigned T = 1024;
+    __shared__ unsigned bins[2048], ws[32];
+    __shared__ unsigned found_prefix, found_mask, found_rank;
+    __shared__ unsigned cbits[kCand], cidx[kCand];
+    const unsigned r = blockIdx.x, lid = threadIdx.x, visible = hist + r + 1u, count = visible > skip ? (visible - skip) / compression : 0u;
+    const unsigned take = min(count, budget / compression);
+    if (count == take || take > T || count <= T) {
+        select1k_row(scores, ids, hist, groups, compression, budget, stride, skip, bins, ws, found_prefix, found_mask, found_rank);
+        return;
+    }
+    const float* sc = scores + (unsigned long long)r * groups;
+    unsigned* out = ids + (unsigned long long)r * stride;
+    // 1. Each thread's maximum over groups lid, lid + T, ... (coalesced), then the take-th largest maximum by select1k's passes over T values.
+    unsigned m = 0u;
+    for (unsigned i = lid; i < count; i += T) m = max(m, __float_as_uint(sc[i]));
+    unsigned prefix = 0, mask = 0, rank = take - 1u;
+    for (unsigned k = 0; k < 3u; ++k) {
+        const unsigned shift = kSelectShift[k], n = kSelectWidth[k], per = n / T;
+        for (unsigned i = lid; i < n; i += T) bins[i] = 0u;
+        __syncthreads();
+        {
+            const unsigned lane = lid & 63u, digit = (m >> shift) & (n - 1u);
+            const bool on = (m & mask) == prefix;
+            unsigned long long pending = __ballot(on);
+            while (pending) {
+                const int leader = __ffsll((long long)pending) - 1;
+                const unsigned ld = __shfl(digit, leader, 64);
+                const unsigned long long same = __ballot(on && digit == ld) & pending;
+                if ((int)lane == leader) atomicAdd(&bins[ld], (unsigned)__popcll(same));
+                pending &= ~same;
+            }
+        }
+        __syncthreads();
+        const unsigned top = n - 1u - lid * per;
+        unsigned sum = 0;
+        for (unsigned j = 0; j < per; ++j) sum += bins[top - j];
+        const unsigned upto = scan1k(sum, ws), from = upto - sum;
+        if (rank >= from && rank < upto) {
+            unsigned left = rank - from;
+            for (unsigned j = 0; j < per; ++j) {
+                const unsigned h = bins[top - j];
+                if (left < h) {
+                    found_prefix = prefix | (top - j) << shift;
+                    found_mask = mask | (n - 1u) << shift;
+                    found_rank = left;
+                    break;
+                }
+                left -= h;
+            }
+        }
+        __syncthreads();
+        prefix = found_prefix;
+        mask = found_mask;
+        rank = found_rank;
+        __syncthreads();
+    }
+    const unsigned bound = prefix;
+    // 2. The groups at or above the bound, each thread's contiguous run counted, placed by one scan and written in order.
+    const unsigned S = (count + T - 1u) / T, g0 = min(count, lid * S), g1 = min(count, g0 + S);
+    unsigned c = 0;
+    for (unsigned i = g0; i < g1; ++i) c += __float_as_uint(sc[i]) >= bound ? 1u : 0u;
+    const unsigned ci = scan1k(c, ws);
+    __shared__ unsigned total;
+    if (lid == T - 1u) total = ci;
+    __syncthreads();
+    const unsigned C = total;
+    if (C > kCand) {
+        select1k_row(scores, ids, hist, groups, compression, budget, stride, skip, bins, ws, found_prefix, found_mask, found_rank);
+        return;
+    }
+    unsigned at = ci - c;
+    for (unsigned i = g0; i < g1; ++i) {
+        const unsigned bits = __float_as_uint(sc[i]);
+        if (bits >= bound) cbits[at] = bits, cidx[at] = i, ++at;
+    }
+    __syncthreads();
+    // 3. select1k's passes over the list (the take-th largest of the list is the row's).
+    prefix = 0, mask = 0, rank = take - 1u;
+    const unsigned lane = lid & 63u;
+    for (unsigned k = 0; k < 3u; ++k) {
+        const unsigned shift = kSelectShift[k], n = kSelectWidth[k], per = n / T;
+        for (unsigned i = lid; i < n; i += T) bins[i] = 0u;
+        __syncthreads();
+        for (unsigned i0 = 0; i0 < C; i0 += T) {
+            const unsigned i = i0 + lid;
+            const unsigned bits = i < C ? cbits[i] : 0u;
+            const bool on = i < C && (bits & mask) == prefix;
+            const unsigned digit = (bits >> shift) & (n - 1u);
+            unsigned long long pending = __ballot(on);
+            while (pending) {
+                const int leader = __ffsll((long long)pending) - 1;
+                const unsigned ld = __shfl(digit, leader, 64);
+                const unsigned long long same = __ballot(on && digit == ld) & pending;
+                if ((int)lane == leader) atomicAdd(&bins[ld], (unsigned)__popcll(same));
+                pending &= ~same;
+            }
+        }
+        __syncthreads();
+        const unsigned top = n - 1u - lid * per;
+        unsigned sum = 0;
+        for (unsigned j = 0; j < per; ++j) sum += bins[top - j];
+        const unsigned upto = scan1k(sum, ws), from = upto - sum;
+        if (rank >= from && rank < upto) {
+            unsigned left = rank - from;
+            for (unsigned j = 0; j < per; ++j) {
+                const unsigned h = bins[top - j];
+                if (left < h) {
+                    found_prefix = prefix | (top - j) << shift;
+                    found_mask = mask | (n - 1u) << shift;
+                    found_rank = left;
+                    break;
+                }
+                left -= h;
+            }
+        }
+        __syncthreads();
+        prefix = found_prefix;
+        mask = found_mask;
+        rank = found_rank;
+        __syncthreads();
+    }
+    // 4. select1k's tail, padding and emission, over the list.
+    const unsigned from = skip + count * compression, tail = visible > from ? visible - from : 0u;
+    for (unsigned i = take * compression + lid; i < stride; i += T) out[i] = i < take * compression + tail ? from + (i - take * compression) : 0xffffffffu;
+    const unsigned S2 = (C + T - 1u) / T, h0 = min(C, lid * S2), h1 = min(C, h0 + S2);
+    unsigned a = 0, b = 0;
+    for (unsigned j = h0; j < h1; ++j) {
+        const unsigned bits = cbits[j];
+        if (bits > prefix) ++a;
+        else if (bits == prefix) ++b;
+    }
+    const unsigned ai = scan1k(a, ws), bi = scan1k(b, ws);
+    unsigned equals = bi - b, emitted = (ai - a) + min(equals, rank + 1u);
+    for (unsigned j = h0; j < h1; ++j) {
+        const unsigned bits = cbits[j];
+        bool on = bits > prefix;
+        if (!on && bits == prefix) {
+            on = equals < rank + 1u;
+            ++equals;
+        }
+        if (!on) continue;
+        const unsigned slot = emitted++, i = cidx[j];
         for (unsigned t = 0; t < compression; ++t) out[slot * compression + t] = skip + i * compression + t;
     }
 }
@@ -7737,6 +7924,92 @@ extern "C" __global__ void __launch_bounds__(256) llmx_copy_list(CopyList L) {
     } else {
         for (unsigned long long i = from + threadIdx.x; i < to; i += 256) c.d[i] = c.s[i];
     }
+}
+// mi50-qwen4: a coupled draft (LLMX_DRAFT_COUPLE, Backend::draft_sample): one row of a ranked draft head's logits drawn as
+// infer::sample draws a token, with the uniform `u` the request's generator gives the verify row this draft stands for, so the
+// draft is the token that row's draw picks where the head's distribution is the target's. The scores within 10 temperatures of the
+// largest (weight >= e^-10) are its candidates, ranked by score then id; top-k, then top-p best first or (top_p >= 1) the kept in
+// id order, walked to u times their weight. Writes the candidate's row in the head (map_ids turns it into the token id).
+extern "C" __global__ void __launch_bounds__(1024) llmx_draft_sample(const float* logits, unsigned* next, unsigned n, float temp, int top_k, float top_p, float u,
+                                                                   const unsigned* map) {
+    constexpr unsigned T = 1024, CAP = 1024;
+    __shared__ float cs[CAP], red[16];
+    __shared__ unsigned ci[CAP], rk[CAP], sorted[CAP], cnt, best_at[16];
+    const unsigned tid = threadIdx.x, lane = tid & 63u, w = tid >> 6;
+    float m = -INFINITY;
+    unsigned at = 0;
+    for (unsigned i = tid; i < n; i += T) {
+        const float v = logits[i];
+        if (v > m) m = v, at = i;
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) {
+        const float om = __shfl_xor(m, o, 64);
+        const unsigned oa = __shfl_xor(at, o, 64);
+        if (om > m || (om == m && oa < at)) m = om, at = oa;
+    }
+    if (lane == 0) red[w] = m, best_at[w] = at;
+    if (tid == 0) cnt = 0;
+    __syncthreads();
+    float M = red[0];
+    unsigned A = best_at[0];
+    for (unsigned i = 1; i < 16; ++i)
+        if (red[i] > M || (red[i] == M && best_at[i] < A)) M = red[i], A = best_at[i];
+    if (!(M > -INFINITY) || !(temp > 0.0f) || !isfinite(M)) {
+        if (tid == 0) next[0] = A;
+        return;
+    }
+    const float thr = M - 10.0f * temp;
+    for (unsigned i = tid; i < n; i += T) {
+        const float v = logits[i];
+        if (v >= thr) {
+            const unsigned c = atomicAdd(&cnt, 1u);
+            if (c < CAP) cs[c] = v, ci[c] = i;
+        }
+    }
+    __syncthreads();
+    const unsigned C = min(cnt, CAP);
+    for (unsigned j = tid; j < C; j += T) {
+        const float sj = cs[j];
+        const unsigned mj = map[ci[j]];
+        unsigned r = 0;
+        for (unsigned i = 0; i < C; ++i) r += (cs[i] > sj || (cs[i] == sj && map[ci[i]] < mj)) ? 1u : 0u;
+        rk[j] = r;
+    }
+    __syncthreads();
+    for (unsigned j = tid; j < C; j += T) sorted[rk[j]] = j;
+    __syncthreads();
+    if (tid) return;
+    const unsigned keep = (top_k > 0 && (unsigned)top_k < C) ? (unsigned)top_k : C;
+    unsigned pick = sorted[0];
+    if (top_p < 1.0f || keep > 128u) {
+        double sum = 0.0;
+        for (unsigned r = 0; r < keep; ++r) sum += expf((cs[sorted[r]] - M) / temp);
+        const double goal = (top_p < 1.0f ? top_p : 1.0f) * sum;
+        double nw = 0.0;
+        unsigned nucleus = 0;
+        do nw += expf((cs[sorted[nucleus]] - M) / temp), ++nucleus; while (nucleus < keep && nw < goal);
+        const double target = (double)u * nw;
+        double acc = 0.0;
+        for (unsigned r = 0; r < nucleus; ++r)
+            if (target < (acc += expf((cs[sorted[r]] - M) / temp))) { pick = sorted[r]; break; }
+    } else {
+        // the kept in id order (insertion order into rk's free slots: reuse rk as the id-ordered list)
+        for (unsigned r = 0; r < keep; ++r) rk[r] = sorted[r];
+        for (unsigned a = 1; a < keep; ++a) {
+            const unsigned x = rk[a], mx = map[ci[x]];
+            unsigned b = a;
+            while (b > 0 && map[ci[rk[b - 1]]] > mx) rk[b] = rk[b - 1], --b;
+            rk[b] = x;
+        }
+        double sum = 0.0;
+        for (unsigned r = 0; r < keep; ++r) sum += expf((cs[rk[r]] - M) / temp);
+        const double target = (double)u * sum;
+        double acc = 0.0;
+        for (unsigned r = 0; r < keep; ++r)
+            if (target < (acc += expf((cs[rk[r]] - M) / temp))) { pick = rk[r]; break; }
+    }
+    next[0] = ci[pick];
 }
 // mi50-qwen4: a ranked draft head's argmax into token ids (Backend::map_ids): id below n -> map[id], else none; none where after's id is none or more.
 extern "C" __global__ void llmx_map_ids(unsigned* ids, const unsigned* map, unsigned rows, unsigned n, unsigned none, const unsigned* after) {

@@ -408,6 +408,17 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
         static const bool report = std::getenv("LLMX_FIT_REPORT") != nullptr;
         if (report && !devices[d].host) {
             const double M = 1048576.0;
+            static bool layers_said = false;
+            if (!layers_said) {
+                layers_said = true;
+                for (size_t l = 0; l < fp.cache.size(); ++l) {
+                    std::fprintf(stderr, "fit: layer %zu cache %.2f MiB buffers", l, fp.cache[l] / M);
+                    if (l < fp.cache_buffers.size()) for (size_t b : fp.cache_buffers[l]) std::fprintf(stderr, " %.2f", b / M);
+                    std::fprintf(stderr, "\n");
+                }
+                std::fprintf(stderr, "fit: drafter_cache %.2f drafter_stage_cache %.2f tables %.2f context_rows %zu activations_per_row %zu\n", fp.drafter_cache / M,
+                             fp.drafter_stage_cache / M, fp.tables / M, fp.context_rows, fp.activations_per_row);
+            }
             const size_t pr = devices[d].priced ? devices[d].priced(pass_widths(fp, rows, logit_rows.value_or(rows), last)) : 0;
             std::fprintf(stderr, "fit: dev %zu layers %zu+%zu rows %zu: weights %.0f lookup %.0f cache %.1f drafter_cache %.0f ends %.0f head_rows %.0f arena %.0f kept %.0f scratch %.0f host %.0f free %.0f\n",
                          d, i, k, rows, (prefix[d][i + k] - prefix[d][i]) / M, (lookup_prefix[d][i + k] - lookup_prefix[d][i]) / M, (cached[d][i + k] - cached[d][i] + replicas(i, k)) / M,
