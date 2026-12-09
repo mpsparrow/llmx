@@ -7102,9 +7102,22 @@ extern "C" __global__ void __launch_bounds__(1024) llmx_kv_index_select1k(const 
             const unsigned shift = kSelectShift[k], n = kSelectWidth[k], per = n / T;
             for (unsigned i = lid; i < n; i += T) bins[i] = 0u;
             __syncthreads();
-            for (unsigned i = lid; i < count; i += T) {
-                const unsigned bits = __float_as_uint(sc[i]);
-                if ((bits & mask) == prefix) atomicAdd(&bins[(bits >> shift) & (n - 1u)], 1u);
+            // The wave's lanes of one digit add together, one atomic a digit a wave: the scores' top bits take few digits, and a
+            // block's atomics on them otherwise serialize (counts are counts: the histogram is the same).
+            const unsigned lane = lid & 63u;
+            for (unsigned i0 = 0; i0 < count; i0 += T) {
+                const unsigned i = i0 + lid;
+                const unsigned bits = i < count ? __float_as_uint(sc[i]) : 0u;
+                const bool on = i < count && (bits & mask) == prefix;
+                const unsigned digit = (bits >> shift) & (n - 1u);
+                unsigned long long pending = __ballot(on);
+                while (pending) {
+                    const int leader = __ffsll((long long)pending) - 1;
+                    const unsigned ld = __shfl(digit, leader, 64);
+                    const unsigned long long same = __ballot(on && digit == ld) & pending;
+                    if ((int)lane == leader) atomicAdd(&bins[ld], (unsigned)__popcll(same));
+                    pending &= ~same;
+                }
             }
             __syncthreads();
             // Thread t sums its run of bins from the top digit down; the run holding the rank finds the digit (select_pick's rule).
