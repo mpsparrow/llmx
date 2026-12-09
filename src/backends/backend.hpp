@@ -1170,6 +1170,11 @@ public:
         (void)ids; (void)logits; (void)rows; (void)n; (void)after; (void)skip;
         lacks(Op::argmax_rows);
     }
+    // mi50-qwen4: ids[r] = map[ids[r]] where below `n`, else `none`, and `none` where `after` (when given) holds `none` or more; false where the backend lacks it.
+    virtual bool map_ids(Slice ids, CSlice map, size_t rows, size_t n, size_t none, CSlice after) {
+        (void)ids; (void)map; (void)rows; (void)n; (void)none; (void)after;
+        return false;
+    }
     // argmax_rows over a vocabulary split into slices on several devices, around a sum of the candidates (docs/src/backends-backend.md).
     // argmax_part writes a row's (largest, its id as a float value, NaN or +inf flag) at slot `slot` of `slots` and zeros in the others; the row's id `skip` is passed over where the slice holds it.
     virtual void argmax_part(Slice cands, CSlice logits, size_t rows, size_t n, size_t first, size_t slot, size_t slots, size_t skip = SIZE_MAX) {

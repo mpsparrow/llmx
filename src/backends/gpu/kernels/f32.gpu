@@ -7246,6 +7246,38 @@ extern "C" __global__ void llmx_argmax_merge(const float* parts, unsigned* ids, 
     }
     ids[r] = argmax_id(v, id, bad, n, after, r);
 }
+// mi50-qwen4: copies held in a row as one launch (backend_core.hpp copy_list): block (x, y) copies bytes 4096 x .. of copy y, 16 bytes a
+// thread where both ends and the span are 16-byte aligned, else 4 or 1.
+struct CopyListEntry {
+    unsigned char* d;
+    const unsigned char* s;
+    unsigned long long b;
+};
+struct CopyList {
+    unsigned long long n;
+    CopyListEntry e[24];
+};
+extern "C" __global__ void __launch_bounds__(256) llmx_copy_list(CopyList L) {
+    const CopyListEntry c = L.e[blockIdx.y];
+    const unsigned long long from = (unsigned long long)blockIdx.x * 4096;
+    if (from >= c.b) return;
+    const unsigned long long to = from + 4096 < c.b ? from + 4096 : c.b;
+    const unsigned long long a = (unsigned long long)c.d | (unsigned long long)c.s | from | to;
+    if ((a & 15) == 0) {
+        for (unsigned long long i = from + threadIdx.x * 16; i < to; i += 256 * 16) *(uint4*)(c.d + i) = *(const uint4*)(c.s + i);
+    } else if ((a & 3) == 0) {
+        for (unsigned long long i = from + threadIdx.x * 4; i < to; i += 256 * 4) *(unsigned*)(c.d + i) = *(const unsigned*)(c.s + i);
+    } else {
+        for (unsigned long long i = from + threadIdx.x; i < to; i += 256) c.d[i] = c.s[i];
+    }
+}
+// mi50-qwen4: a ranked draft head's argmax into token ids (Backend::map_ids): id below n -> map[id], else none; none where after's id is none or more.
+extern "C" __global__ void llmx_map_ids(unsigned* ids, const unsigned* map, unsigned rows, unsigned n, unsigned none, const unsigned* after) {
+    for (unsigned r = threadIdx.x; r < rows; r += blockDim.x) {
+        const unsigned id = ids[r];
+        ids[r] = id < n && !(after && after[r] >= none) ? map[id] : none;
+    }
+}
 // A row's candidate for argmax_pick from its slices' maxima (Backend::argmax_part): (largest, first + its id, 1 where a slice saw a NaN or an infinity) at `slot`, zeros in the row's other slots.
 extern "C" __global__ void llmx_argmax_part(const float* parts, float* cands, unsigned nslice, unsigned first, unsigned slot, unsigned slots) {
     const unsigned r = blockIdx.x;

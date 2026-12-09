@@ -6781,6 +6781,11 @@ LLMX_STEP(q5_k16, rq::Q5_K, short)
 LLMX_STEP(q6_k16, rq::Q6_K, short)
 #endif
 
+// ---- mi50-qwen4: the decode MoE step after Ruby's kernels (kernels/mi50_rbmoe.h) ----
+#if GPU_DOT4 && GPU_WAVE == 64
+#include "backends/gpu/kernels/mi50_rbmoe.h"
+#endif
+
 // ---- mi50-qwen4: Qwen4-35B-A3B's hyper-connection entry on gfx906 (kernels/mi50_hcx.h; tools/mi50/hcx.gpu times the same code) ----
 namespace mi50_hcx {
 #include "backends/gpu/kernels/mi50_hcx.h"

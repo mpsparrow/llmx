@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdio>
 #include <cstdlib>
 #include <algorithm>
 #include <cstddef>
@@ -55,7 +56,68 @@ inline size_t draft_vocab(size_t n) {
     }();
     return v && v < n ? v : n;
 }
+// mi50-qwen4: LLMX_DRAFT_RANK names a file of 32-bit token ids, most frequent first (tools/mi50/draft_rank.py): a draft then reads
+// the head rows of its first LLMX_DRAFT_VOCAB ids, copied once into a buffer of their own, and maps its argmax back to the id.
+// Ids in BPE order hold fewer of the drafts a frequency order does (code: 76 / 62 / 47% kept at 65536 against 89 / 74 / 58% for
+// the whole vocabulary). Null where unset, unreadable, or the backend cannot map ids.
+struct DraftRanked {
+    backend::BufferPtr rows, map;
+    size_t n = 0;
+};
+inline const std::vector<uint32_t>& draft_rank_ids() {
+    static const std::vector<uint32_t> ids = [] {
+        std::vector<uint32_t> v;
+        const char* e = std::getenv("LLMX_DRAFT_RANK");
+        if (!e || !*e) return v;
+        if (FILE* f = std::fopen(e, "rb")) {
+            uint32_t buf[4096];
+            size_t got;
+            while ((got = std::fread(buf, sizeof(uint32_t), 4096, f)) > 0) v.insert(v.end(), buf, buf + got);
+            std::fclose(f);
+        }
+        return v;
+    }();
+    return ids;
+}
+inline const DraftRanked* draft_ranked(backend::Backend& b, const Weight& output) {
+    const std::vector<uint32_t>& ids = draft_rank_ids();
+    const size_t n = draft_vocab(output.nout);
+    if (ids.empty() || n >= output.nout || n > ids.size()) return nullptr;
+    const backend::WeightView w = output.operand();
+    const quant::StorageType* type = quant::storage_type(w.type);
+    if (!type || !type->block_size || w.scale_count || output.nin % type->block_size) return nullptr;
+    const size_t row_bytes = output.nin / type->block_size * type->type_size;
+    if (row_bytes % sizeof(float)) return nullptr;
+    for (size_t i = 0; i < n; ++i)
+        if (ids[i] >= output.nout) return nullptr;
+    // Kept for the process's life: one entry a (backend, head), never freed, so no buffer outlives its backend's teardown order.
+    static std::vector<std::pair<std::pair<const void*, const void*>, DraftRanked*>> cache;
+    const std::pair<const void*, const void*> key{&b, w.data.buffer};
+    for (auto& [k, v] : cache)
+        if (k == key) return v->n ? v : nullptr;
+    auto* r = new DraftRanked;
+    cache.push_back({key, r});
+    r->rows = b.alloc_weight(n * row_bytes);
+    r->map = b.alloc(n * sizeof(uint32_t));
+    const size_t width = row_bytes / sizeof(float);
+    for (size_t at = 0; at < n; at += 2048) {
+        const size_t c = std::min<size_t>(2048, n - at);
+        b.gather_rows({r->rows.get(), at * width}, w.data, width, ids.data() + at, c);
+    }
+    b.write(*r->map, 0, ids.data(), n * sizeof(uint32_t));
+    r->n = n;
+    return r;
+}
 inline void draft_head(const DraftStep& s, const Weight& output, backend::CSlice x, size_t nin) {
+    if (s.width == 1)
+        if (const DraftRanked* r = draft_ranked(s.b, output)) {
+            backend::WeightView w = output.operand();
+            w.data = {r->rows.get(), 0};
+            s.b.matmul_logits(w, x, s.logits, nin, r->n, s.rows, s.runs, s.dtype);
+            s.b.argmax_rows(s.next, s.logits, s.rows, r->n);
+            if (s.b.map_ids(s.next, {r->map.get(), 0}, s.rows, r->n, output.nout, s.id)) return;
+            throw std::runtime_error("inference: LLMX_DRAFT_RANK on a backend that cannot map draft ids");
+        }
     const size_t n = s.width > 1 ? output.nout : draft_vocab(output.nout);
     s.b.matmul_logits(output.operand(), x, s.logits, nin, n, s.rows, s.runs, s.dtype);
     if (s.width > 1) s.b.argmax_part(s.partial, s.logits, s.rows, n, s.first, s.member, s.width);
