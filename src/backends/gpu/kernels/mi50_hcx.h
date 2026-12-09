@@ -272,10 +272,12 @@ __device__ inline void hcx(const HcEntry& a, unsigned pf) {
     grid_sync64((unsigned long long*)(P + kPBar) + BUILD, NB, wave);
     HCX_STAMP(3);
     // ---- each row's roots, low and its twin, inject gates; x written back by the groups' first blocks.
+    // mi50-qwen4: every row of the build without a branch on N (a row past N redoes row 0, its stores dropped), so the rows' load,
+    // reduction and twin chains interleave; each row's arithmetic is unchanged.
 #pragma unroll
     for (unsigned c = 0; c < C; ++c) {
-        if (c >= N) break;
-        const float* R0 = PR + c * kRow;
+        const bool live = c < N;
+        const float* R0 = PR + (live ? c : 0u) * kRow;
         float pd[kNG], ss[kNG];
 #pragma unroll
         for (unsigned g = 0; g < kNG; ++g) pd[g] = R0[kRDown + g * kL + t];
@@ -290,7 +292,7 @@ __device__ inline void hcx(const HcEntry& a, unsigned pf) {
         for (unsigned h = 0; h < kH; ++h) v = fmaf(rrv[h], pd[2 * h] + pd[2 * h + 1], v);
         v = v * a.scale;
         const float y = v / (1.0f + expf(-v));
-        if (b == 0) a.low[c * kL + t] = y;
+        if (b == 0 && live) a.low[c * kL + t] = y;
         const float am = xmax(fabsf(y), 16);
         if (twin_fast(am)) {
             lq[c][t] = twin_q(y, 127.0f / am);
@@ -298,12 +300,12 @@ __device__ inline void hcx(const HcEntry& a, unsigned pf) {
         } else {
             (void)twin_value<signed char, 127>(y, am, lq[c] + t, ldd[c] + t / 32, (int)(t % 32));
         }
-        if (a.inj && b == 0 && t < kH) {
+        if (a.inj && b == 0 && t < kH && live) {
             float w = 0.0f;
             for (unsigned h = 0; h < kH; ++h) w = fmaf(rrv[h], R0[kRInj + (2 * h) * kH + t] + R0[kRInj + (2 * h + 1) * kH + t], w);
             a.injg[c * kH + t] = w;
         }
-        if (lead >= 0 && a.blk) {
+        if (lead >= 0 && a.blk && live) {
             const unsigned gbase = (g0 + (lead > 0 ? 1 : 0)) * kKG;
             *(float4*)(a.x + (unsigned long long)c * kR + gbase + i4) = *(const float4*)(R0 + kRXs + gbase + i4);
         }
@@ -320,11 +322,10 @@ __device__ inline void hcx(const HcEntry& a, unsigned pf) {
         const Pair up_p = load_pair(&stage[wave][(lane / 4) * kURowW + 17 * (lane % 4)]);
 #pragma unroll
         for (unsigned c = 0; c < C; ++c) {
-            if (c >= N) break;
             const unsigned r = lane / 4, p = lane % 4;
             float v = pair_dot2(up_p, (const int*)(lq[c] + 64 * p), ldd[c] + 2 * p);
             v = xsum(v, 2);
-            if (p == 0) PR[c * kRow + kRGate + row0 + r] = v;
+            if (p == 0 && c < N) PR[c * kRow + kRGate + row0 + r] = v;
         }
         // ---- the chunk's arrival: its last unit mixes it for every row.
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -335,24 +336,26 @@ __device__ inline void hcx(const HcEntry& a, unsigned pf) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #pragma unroll
         for (unsigned c = 0; c < C; ++c) {
-            if (c >= N) break;
+            // mi50-qwen4: no branch on N (a row past N redoes row 0, its stores dropped), so the rows' chains interleave.
+            const bool live = c < N;
+            const unsigned cr = live ? c : 0u;
             if (lane < kUChunk) {
-                const float* R0 = PR + c * kRow;
+                const float* R0 = PR + cr * kRow;
                 const unsigned d = ch * kUChunk + lane;
                 float gs[kH], xs[kH], ws[kH];
 #pragma unroll
                 for (unsigned s = 0; s < kH; ++s) {
                     gs[s] = R0[kRGate + s * kE + d];
-                    xs[s] = a.blk ? R0[kRXs + s * kE + d] : a.x[(unsigned long long)c * kR + s * kE + d];
+                    xs[s] = a.blk ? R0[kRXs + s * kE + d] : a.x[(unsigned long long)cr * kR + s * kE + d];
                     ws[s] = a.nw[s * kE + d];
                 }
                 float sum = 0.0f;
 #pragma unroll
-                for (unsigned s = 0; s < kH; ++s) sum = fmaf(xs[s] * (rr[c][s] * ws[s]), sigm(gs[s]), sum);
+                for (unsigned s = 0; s < kH; ++s) sum = fmaf(xs[s] * (rr[cr][s] * ws[s]), sigm(gs[s]), sum);
                 const float o = sum / (float)kH;
                 const unsigned long long oi = (unsigned long long)c * kE + d;
-                a.out[oi] = o;
-                if (a.oq) {
+                if (live) a.out[oi] = o;
+                if (a.oq && live) {
                     const float am = xmax(fabsf(o), 16);
                     if (twin_fast(am)) {
                         a.oq[oi] = twin_q(o, 127.0f / am);
