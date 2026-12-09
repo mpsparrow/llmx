@@ -4556,7 +4556,14 @@ public:
                 const Args args(q + at, o + at, kc, vc, tp, fp + lead, ep + lead, n_head, n_head_kv, bt, kh, vh, scale, nsplit, chunk, vp, idp + size_mul(lead, per), stride, shift, ng);
                 // Four heads of a KV head a block, each head its one-head bits (kernels/f32.gpu, sparse_vec_grouped), where the groups fill the compute units, as the Vulkan backend chooses.
                 // mi50-qwen4: a prompt's rows (64 or more) on the 8-head wave build (kernels/f32.gpu, llmx_sparse_attention_vec256_g8w), K and V read once a KV head.
-                if (head_dim == 256 && ratio == 8 && kh && vh && shift == 0 && left >= 64 && chunk <= 512 && dev_.caps.subgroup_size == 64 && kernels_[kSparseVec256G8W] && g8w_on_)
+                // mi50-qwen4: LLMX_SPARSE_DECODE=g4 / g8w puts a call of at most kDecodeSparseRows rows (decode, a verify window) on the grouped builds,
+                // which read a KV head's rows once for its heads (every such call alike, so a row keeps one build's bits in every window).
+                const bool dec = left <= kDecodeSparseRows;
+                if (dec && sparse_decode_ == 2 && head_dim == 256 && ratio == 8 && kh && vh && shift == 0 && chunk <= 512 && dev_.caps.subgroup_size == 64 && kernels_[kSparseVec256G8W])
+                    launch(kSparseVec256G8W, (unsigned)(left * (n_head / 8) * nsplit), 1, args);
+                else if (dec && sparse_decode_ == 1 && ratio % 4 == 0)
+                    launch(head_dim == 256 ? kSparseVec256G4 : kSparseVecG4, (unsigned)(left * (n_head / 4) * nsplit), 1, args);
+                else if (head_dim == 256 && ratio == 8 && kh && vh && shift == 0 && left >= 64 && chunk <= 512 && dev_.caps.subgroup_size == 64 && kernels_[kSparseVec256G8W] && g8w_on_)
                     launch(kSparseVec256G8W, (unsigned)(left * (n_head / 8) * nsplit), 1, args);
                 else if (ratio % 4 == 0 && left * size_t(n_head) / 4 >= size_t(dev_.caps.compute_units))
                     launch(head_dim == 256 ? kSparseVec256G4 : kSparseVecG4, (unsigned)(left * (n_head / 4) * nsplit), 1, args);
@@ -7798,6 +7805,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     const bool scores_tile_on_ = !std::getenv("LLMX_NO_SCORES_TILE");
     const bool no_entry_ = std::getenv("LLMX_NO_ENTRY") != nullptr;
     const bool select1k_on_ = !std::getenv("LLMX_NO_SELECT1K");
+    const int sparse_decode_ = [] { const char* e = std::getenv("LLMX_SPARSE_DECODE"); return !e ? 0 : !std::strcmp(e, "g4") ? 1 : !std::strcmp(e, "g8w") ? 2 : 0; }();   // mi50-qwen4: decode sparse attention build
     const size_t scores16_min_ = [] { const char* e = std::getenv("LLMX_SCORES16_MIN"); const size_t n = e ? std::strtoul(e, nullptr, 10) : 16; return n < 1 ? size_t(1) : n; }();   // mi50-qwen4: the fewest rows the fork's score kernels take   // mi50-qwen4: the indexer selection of a few rows in one launch (select_kv)   // mi50-qwen4: hyper-connection mixes without the entry rule (hyper_mix)   // mi50-qwen4: upstream's prompt score tile (select_kv), else the fork's 64-row kernels   // mi50-qwen4: prompt indexer scores, 8 lanes a group (select_kv)
     const bool wide_prompt_on_ = !std::getenv("LLMX_NO_WIDE_PROMPT");   // mi50-qwen4: F32 / BF16 prompt products on the wide tile (prompt_tile)
     const bool sel_stats_ = std::getenv("LLMX_SEL_STATS") != nullptr;   // mi50-qwen4 debug: prompt rows' selection overlap (sparse_attention)
