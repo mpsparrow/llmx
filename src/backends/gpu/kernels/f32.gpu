@@ -7097,7 +7097,7 @@ __device__ inline unsigned scan1k(unsigned v, unsigned* ws) {
     return r;
 }
 // The row's scores a thread holds (a run of at most kSel1kRegs groups each, read once), or read from memory at every pass past that.
-constexpr unsigned kSel1kRegs = 32;
+constexpr unsigned kSel1kRegs = 16;   // 64 registers a thread at 1024 threads: 32 spilled
 template <bool REGS>
 __device__ inline void select1k_row(const float* sc, unsigned* out, unsigned count, unsigned take, unsigned visible, unsigned skip, unsigned compression, unsigned stride,
                                     unsigned* bins, unsigned* ws, unsigned& found_prefix, unsigned& found_mask, unsigned& found_rank) {
