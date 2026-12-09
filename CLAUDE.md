@@ -33,10 +33,11 @@ the full record of experiments: `tools/mi50/README.md`.
   1800 MHz under decode (dips to 1556), **power-capped at 178 W** (the board's maximum cap; cannot be raised). Forcing the
   `high` performance level changes nothing. Short harness kernels run at idle clocks (~0.9 GHz): harness times of latency-bound
   kernels understate their in-model speed.
-- **Decode speed is bimodal from process to process** (~111 vs ~121 tok/s tg128, stable within a process): in the slow mode the
-  SMU holds HBM at 800 MHz (fclk 1080) instead of 1000 (fclk 1278); every kernel is 4-15% slower. CPU pinning has no effect.
-  A/B decode only with interleaved repeats (`ab.sh`) and compare within a mode. Pinning mclk (`power_dpm_force_performance_level`
-  high, or manual + `pp_dpm_mclk` 2) should remove the slow mode; needs root on the VM, not yet tried (ask the user).
+- **Decode speed is bimodal from process to process** (~112 vs ~121 tok/s tg128, stable within a process; every kernel 4-15% slower).
+  Not fclk / mclk: under `high` slow runs show fclk at its top level during decode, and entering `manual` mode (with or without pinned
+  fclk / mclk) makes the slow mode near certain, so production stays at `high` (2026-12-09, `vm/pmode.sh`). CPU pinning and the
+  COMPUTE power profile have no effect. A/B decode only by profile per kernel with the mode factor divided out (`vm/cmp_prof.py`) or by
+  interleaved repeats (`ab.sh`) compared within a mode. Decode is power-limited: SCLK 1650-1690 MHz at the 178 W cap.
 - `s_memrealtime` ticks at **25 MHz** here (40 ns), not 100.
 - Unaligned dword / dwordx2 global loads work on gfx906 (ROCm's unaligned mode): a 2-byte aligned block format needs no 16-bit loads.
 - A wave's loads return in issue order; `__syncthreads` waits for all of them (`lds_sync` waits for LDS only).
@@ -113,6 +114,11 @@ cycle's depth (`spec::draft_depths`), so `--draft-max` is a cap (`llmx generate`
 | `qsa_prep` (q/k/indexer-q norm-ropes + KV write, one launch; `LLMX_NO_QSA_PREP`), gated sparse merge (`LLMX_NO_GATED_MERGE`) | decode +1.1%, +0.6% |
 | online-softmax rescale skipped below the running max (`attention_vec`, `sparse_vec_grouped`; same bits) | - |
 | production at `--ubatch 1536` (229k context, more than the old 224k) | 64k prompt +9% over 512 |
+| upstream land-20261208 merged (branch `merge-test-1208`: score tile, gated-delta spills, hc stream-first, route j4, ...) | level; `LLMX_NO_SCORES_TILE` keeps the fork's prompt score kernels (+1% at 50k-107k) |
+| `llmx_kv_index_select1k` (one launch, 1024 threads a row, ballot-merged histogram atomics; `LLMX_NO_SELECT1K`), the same ids | selection 589 -> 532 us a token at 32k |
+| `attention_vec_merge`: maxima staged once, eight parts loaded ahead (same bits) | merge 214 -> 146 us a token at 32k |
+| decode rows on `llmx_kv_index_scores_p` (`LLMX_SCORES16_MIN`, default 1; the same ids) | scores 381 -> 171 us a token at 32k; together -3.2% kernel time at 32k |
+| `llmx_delta_step`'s gated norm for all rows at once (same bits) | 4-row step -1 us |
 
 Served (draft 3), official / 12-07 morning (ubatch 512) / 12-07 overnight (ubatch 1536, production since): prose 102.3 / 108.2 /
 118.5, code 123.4 / 134.0 / 144.5, prompts 12.7k 1061 / 1053 / 1383, 50k 928 / 925 / 1299, 107k 807 / 802 / 1233, 171k 705 / 700 /
@@ -139,6 +145,12 @@ Served (draft 3), official / 12-07 morning (ubatch 512) / 12-07 overnight (ubatc
 - **Q8_0 prompt tile** at 128 x 128 (8 x 8 a thread) or double-buffered 128 x 64: bit-identical, 6-12% slower than the tall
   tile (~19 TOPS, 35% of int8 peak). **Union-tile sparse attention**: 8 consecutive rows' selections union to 2.3-2.8x one row's.
 - **G8 sparse attention**: prefetch 3 slots ahead, one readlane a head: no change (it is neither the gather depth nor the reduction).
+
+- **2026-12-09** (tools/mi50/README.md, Overnight 2026-12-08/09): gate_up sharing an expert's weights across a verify window's
+  entries (slower: registers and LDS), hcx_entry4 with every row's loads first or without the branch on N (none / slower at 1-2 rows),
+  upstream's hc_mix_q8 / q8c (`LLMX_NO_ENTRY`, -5% plain), the full or 131072-row draft head (level), grouped sparse attention
+  for decode rows (`LLMX_SPARSE_DECODE`, slower), the selection's scores held in registers (slower). Ruby (ruby-gfx906): faster
+  code drafting (+20%) and long-context decode, but one conversation's cache and nothing on disk.
 
 ## Ideas left (biggest first, all large)
 

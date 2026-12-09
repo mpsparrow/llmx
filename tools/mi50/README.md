@@ -188,6 +188,25 @@ tile by default and the fork's 64-row kernels under `LLMX_NO_SCORES_TILE` (50k /
   noise (the full head's cost eats its acceptance). Production keeps 65536.
 - delta_step's gated norm for all rows at once (kept, same bits): 37.4 vs 38.3 and 34.6 vs 35.8 us at 4 rows.
 
+**Long-context decode** (`vm/longprof.sh`: rocprofv3 of `bench --depth N --p 1 --n 128`; `vm/tail_kern.py` keeps the kernels after
+the history fill; `vm/cmp_prof.py` compares two runs per kernel and divides by the mode factor of untouched kernels, so a process's
+HBM mode does not pass for a change; tok/s A/Bs at depth swing 8% with the mode and settled nothing tonight). build79, plain
+decode: 122 tok/s short, 107 at 16k, 102 at 100k. Decode kernels a token at 16k / 100k: select_wide 590 / 629 us (5 launches
+a layer), sparse attention 484 / 488 + merge 211 / 218, indexer scores 193 / 546. The step from short to 16k is the QSA
+machinery switching on, not growth with length. Changes (each with the same ids as build79: greedy ids at 6k and 25k prompts
+equal, plain and drafted; decode ppl 5.60519, prompt ppl 8192 3.95453 as build79):
+- `llmx_kv_index_select1k` (`LLMX_NO_SELECT1K`): both selection forms' ids for up to 16 rows in one launch, 1024 threads a row:
+  three histogram passes (11, 11, 10 bits) with a wave's lanes of one digit added by one atomic (ballot; plain LDS atomics
+  serialized on the few top digits: at 100k it was slower than the wide form), one count pass over a thread's run, one scan,
+  in-order emission. 589 -> 532 us a token at 32k. Holding the scores in registers (a contiguous run a thread, read once) was
+  slower: 32 a thread spilled (800 us), 16 a thread 727 us (the one read is uncoalesced).
+- `attention_vec_merge`: the parts' maxima staged once, eight parts' values loaded ahead (same bits): merge 214 -> 146 us a token.
+- Decode rows on `llmx_kv_index_scores_p` (`LLMX_SCORES16_MIN`, default now 1; the same ids): 381 -> 171 us a token at 32k.
+- Together at 32k: kernels 9173 -> 8881 us a token (-3.2%), wall 9781 -> 9504.
+- Grouped sparse attention for decode rows (`LLMX_SPARSE_DECODE=g4 / g8w`, default off): 596 / 520 against 482 us: slower.
+- The slow mode is not fclk under `high` either: sampling pp_dpm_fclk during tg128 shows level 7 (1278) in slow (112.8) and fast
+  (121.6) runs alike, and the COMPUTE power profile does not change it (`q11`, 3 rounds).
+
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 
 | phase ends at (us from the first block's start) | median | last block |
