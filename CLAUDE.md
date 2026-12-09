@@ -33,6 +33,11 @@ the full record of experiments: `tools/mi50/README.md`.
   1800 MHz under decode (dips to 1556), **power-capped at 178 W** (the board's maximum cap; cannot be raised). Forcing the
   `high` performance level changes nothing. Short harness kernels run at idle clocks (~0.9 GHz): harness times of latency-bound
   kernels understate their in-model speed.
+- **Production samples**: Open WebUI sends no temperature for qwen4, so requests run at llmx's defaults (0.8, top-k 40, top-p
+  0.95); drafts are kept with probability p(draft) (llmx's sample-and-compare equals Ruby's sampled MTP). Greedy benches overstate
+  drafting gains.
+- **Build defaults trap**: an opt-in switch added after a build started is not in that build (build95 / build96 ran the slow
+  `LLMX_RBMOE` kernels by default; their 87 / 107 tok/s tg128 looked like a machine fault). Check a build's source before blaming the VM.
 - **Decode speed is bimodal from process to process** (~112 vs ~121 tok/s tg128, stable within a process; every kernel 4-15% slower).
   Not fclk / mclk: under `high` slow runs show fclk at its top level during decode, and entering `manual` mode (with or without pinned
   fclk / mclk) makes the slow mode near certain, so production stays at `high` (2026-12-09, `vm/pmode.sh`). CPU pinning and the
@@ -119,6 +124,9 @@ cycle's depth (`spec::draft_depths`), so `--draft-max` is a cap (`llmx generate`
 | `attention_vec_merge`: maxima staged once, eight parts loaded ahead (same bits) | merge 214 -> 146 us a token at 32k |
 | decode rows on `llmx_kv_index_scores_p` (`LLMX_SCORES16_MIN`, default 1; the same ids) | scores 381 -> 171 us a token at 32k; together -3.2% kernel time at 32k |
 | `llmx_delta_step`'s gated norm for all rows at once (same bits) | 4-row step -1 us |
+| frequency-ranked draft head (`LLMX_DRAFT_RANK` + `LLMX_DRAFT_VOCAB`; `tools/mi50/draft_corpus.py`, `draft_rank.py`): the draft reads the rows of the ids the model writes most, copied once, argmax mapped back (`llmx_map_ids`) | drafts kept 78/63/39 -> 81/65/51%; served code 144 -> 151, output after 12.7k 129 -> 138 |
+| held device copies in a row as one `llmx_copy_list` (`LLMX_NO_COPYLIST`; same bits) | level |
+| lv4: Ruby's v4 layout for the routed stacks (`LLMX_LV4`, opt-in; `kernels/mi50_rbmoe.h`, pack at load, `llmx_rbv_*` step, the K tile / stream on lv4 through `WLv4` / `load_lv4`, bit-identical prompt products) | 4-row verify 16.86 -> 16.02 ms, served code 160 -> 174, tg128 +2.3%, pp512 level |
 
 Served (draft 3), official / 12-07 morning (ubatch 512) / 12-07 overnight (ubatch 1536, production since): prose 102.3 / 108.2 /
 118.5, code 123.4 / 134.0 / 144.5, prompts 12.7k 1061 / 1053 / 1383, 50k 928 / 925 / 1299, 107k 807 / 802 / 1233, 171k 705 / 700 /
@@ -126,6 +134,8 @@ Served (draft 3), official / 12-07 morning (ubatch 512) / 12-07 overnight (ubatc
 
 ## Tried and rejected (don't redo without a new idea)
 
+- **Ruby's MoE split on the file's rows** (`LLMX_RBMOE`, a lane a row at a 1152-2176-byte stride): gate/up 56-80 us vs 29 (the
+  lane's reads need Ruby's lane-major layout, which lv4 is); a 64-row tile for every routed group of an lv4 prompt (pp512 -39%).
 - **MoE gate/up rewrites** (LDS-staged lane_row, 16-lane teams, the `mi50_k45.h` group form): 24.8 us in the harness but no
   in-model gain against llmx's 28.5; a load-only kernel needs ~20 us. **MoE down** on the head's lane layout: same 30 us (the
   step is one resident block-round, a chain); with weight loads hoisted before the staging: 36 us (loads return in order).

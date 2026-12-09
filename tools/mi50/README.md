@@ -249,6 +249,27 @@ the K tile's own body reading lv4 through an accessor (WLv4; llmx_lv4t_*). Gates
 drafting identity DM 3 / 5. Plain kernels a token: gate/up Q4_K 28.9 -> 31.9, Q5_K 32.8 -> 31.3, down Q6_K 29.7 -> 23.2, Q5_K 20.5 ->
 23.2 us. Served (ranked head), fast mode: price table 8.22 / 12.56 / 14.31 / 16.86 -> 8.07 / 12.42 / 13.75 / 16.02 ms, code 160.4 ->
 174.4 tok/s, output after 12.7k 149.2; with the grouped prompt kernel pp512 1691 -> 1381 and 12.7k prompts 1405 -> 1170 tok/s.
+The prompt products then went onto the file rows' own builds reading lv4 (a 64-row tile for every group first: pp512 1036; then the
+same split as the file rows, stream / narrow / mid / tile, and the stream's lane loads as quads): pp512 1659 vs 1670 in one A/B,
+prompt ppl 4096x2 4.73824 and 8192 3.95453 (the file rows' bits), tg128 fast mode 121.5 -> 124.3. Kernels a pp512 call: Q4_K tile
+714 -> 685, Q5_K 538 -> 545, Q6_K 500 -> 623 (its second block of a pair sits 2 bytes off its words: three-word reads), streams
+381 / 203 / 288 -> 363 / 177 / 285 us. The pack: 120 stacks, 0.7 s at load.
+
+**Candidate build100** (ranked head 65536 + lv4; image `llmx-mi50:candidate2` on the VM; the ranking at /models/llmx-draft-rank.bin):
+served against production's build76 at production's flags, alternating 76 / 100 / 100 / 76, same-mode pairs (fast, then slow):
+
+| greedy | prose | code | after 12.7k | 69k read / out | 137k read / out |
+|---|---:|---:|---:|---:|---:|
+| build76 fast | 118.3 | 153.2 | 136.8 | 1261 / 125.0 | 1182 / 109.9 |
+| build100 fast | 120.1 | 173.7 | 147.4 | 1271 / 129.1 | 1181 / 106.3 |
+| build76 slow | 110.3 | 146.6 | 129.7 | 1265 / 115.4 | 1188 / 109.8 |
+| build100 slow | 114.2 | 161.7 | 145.0 | 1265 / 121.7 | 1177 / 114.1 |
+
+Price tables (1 / 2 / 3 / 4 rows, fast): build76 8.25 / 12.14 / 14.75 / 18.71, build100 8.03 / 11.57 / 13.80 / 16.12 ms. Sampled as
+Open WebUI asks (temperature 0.8, top-k 40, top-p 0.95; `cmpbench_t.py`), fast / slow pairs: prose 115.0 -> 119.2 / 105.4 -> 111.4,
+code 147.7 -> 169.8 / 132.6 -> 154.8. KV capacity at production's flags 211,200 -> 203,264 tokens (the ranked head's room).
+Ruby for reference (greedy): prose 115-120, code 167-175, output after 117k 135: code now level, long-context output still behind.
+
 
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 
