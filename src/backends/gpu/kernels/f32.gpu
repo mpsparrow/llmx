@@ -7058,6 +7058,106 @@ extern "C" __global__ void llmx_kv_index_select_wide(const float* scores, unsign
     emit_groups(sc, out, first, end, pre, left, all, compression, skip, emitted, equals, sa, sa + kThreads);
 }
 
+// mi50-qwen4: llmx_kv_index_select_wide's ids for up to a few rows in one launch, a block of 1024 threads a row (decode and an MTP
+// verify window, where the wide form's five launches cost ~60 us a layer). The same three digits (11, 11 and 10 bits of the raw score
+// bits) from block histograms over the row's scores give the same take-th largest bits and equals left; then each thread counts the
+// greater and equal scores of its own contiguous run of groups, one block scan places the runs, and each run emits in order: the
+// greater ones and the earliest equal ones, as emit_groups does, so every id lands in the slot the wide form gives it.
+__device__ inline unsigned scan1k(unsigned v, unsigned* ws) {
+    const unsigned lane = threadIdx.x & 63u, w = threadIdx.x >> 6;
+#pragma unroll
+    for (unsigned d = 1; d < 64u; d <<= 1) {
+        const unsigned x = __shfl_up(v, d, 64);
+        if (lane >= d) v += x;
+    }
+    if (lane == 63u) ws[w] = v;
+    __syncthreads();
+    if (threadIdx.x < 64u) {
+        unsigned t = threadIdx.x < 16u ? ws[threadIdx.x] : 0u;
+#pragma unroll
+        for (unsigned d = 1; d < 16u; d <<= 1) {
+            const unsigned x = __shfl_up(t, d, 64);
+            if (threadIdx.x >= d) t += x;
+        }
+        if (threadIdx.x < 16u) ws[16 + threadIdx.x] = t;
+    }
+    __syncthreads();
+    const unsigned r = v + (w ? ws[16 + w - 1u] : 0u);
+    __syncthreads();
+    return r;
+}
+extern "C" __global__ void __launch_bounds__(1024) llmx_kv_index_select1k(const float* scores, unsigned* ids, unsigned hist, unsigned groups, unsigned compression, unsigned budget,
+                                                                        unsigned stride, unsigned skip) {
+    constexpr unsigned T = 1024;
+    __shared__ unsigned bins[2048], ws[32];
+    __shared__ unsigned found_prefix, found_mask, found_rank;
+    const unsigned r = blockIdx.x, lid = threadIdx.x, visible = hist + r + 1u, count = visible > skip ? (visible - skip) / compression : 0u;
+    const unsigned take = min(count, budget / compression);
+    const float* sc = scores + (unsigned long long)r * groups;
+    unsigned* out = ids + (unsigned long long)r * stride;
+    const bool all = count == take;
+    unsigned prefix = 0, mask = 0, rank = take ? take - 1u : 0u;
+    if (!all) {
+        for (unsigned k = 0; k < 3u; ++k) {
+            const unsigned shift = kSelectShift[k], n = kSelectWidth[k], per = n / T;
+            for (unsigned i = lid; i < n; i += T) bins[i] = 0u;
+            __syncthreads();
+            for (unsigned i = lid; i < count; i += T) {
+                const unsigned bits = __float_as_uint(sc[i]);
+                if ((bits & mask) == prefix) atomicAdd(&bins[(bits >> shift) & (n - 1u)], 1u);
+            }
+            __syncthreads();
+            // Thread t sums its run of bins from the top digit down; the run holding the rank finds the digit (select_pick's rule).
+            const unsigned top = n - 1u - lid * per;
+            unsigned sum = 0;
+            for (unsigned j = 0; j < per; ++j) sum += bins[top - j];
+            const unsigned upto = scan1k(sum, ws), from = upto - sum;
+            if (rank >= from && rank < upto) {
+                unsigned left = rank - from;
+                for (unsigned j = 0; j < per; ++j) {
+                    const unsigned h = bins[top - j];
+                    if (left < h) {
+                        found_prefix = prefix | (top - j) << shift;
+                        found_mask = mask | (n - 1u) << shift;
+                        found_rank = left;
+                        break;
+                    }
+                    left -= h;
+                }
+            }
+            __syncthreads();
+            prefix = found_prefix;
+            mask = found_mask;
+            rank = found_rank;
+            __syncthreads();
+        }
+    }
+    // The causal tail after the taken groups, then padding (the wide form's stage 3, first slice).
+    const unsigned from = skip + count * compression, tail = visible > from ? visible - from : 0u;
+    for (unsigned i = take * compression + lid; i < stride; i += T) out[i] = i < take * compression + tail ? from + (i - take * compression) : 0xffffffffu;
+    // Each thread's run of groups, counted, placed by one scan, then emitted in order.
+    const unsigned S = (count + T - 1u) / T, g0 = min(count, lid * S), g1 = min(count, g0 + S);
+    unsigned a = 0, b = 0;
+    for (unsigned i = g0; i < g1; ++i) {
+        const unsigned bits = __float_as_uint(sc[i]);
+        if (all || bits > prefix) ++a;
+        else if (bits == prefix) ++b;
+    }
+    const unsigned ai = scan1k(a, ws), bi = scan1k(b, ws);
+    unsigned equals = bi - b, emitted = (ai - a) + min(equals, rank + 1u);
+    for (unsigned i = g0; i < g1; ++i) {
+        const unsigned bits = __float_as_uint(sc[i]);
+        bool on = all || bits > prefix;
+        if (!on && bits == prefix) {
+            on = equals < rank + 1u;
+            ++equals;
+        }
+        if (!on) continue;
+        const unsigned slot = emitted++;
+        for (unsigned t = 0; t < compression; ++t) out[slot * compression + t] = skip + i * compression + t;
+    }
+}
+
 // The id of each row's largest logit, ties to the lowest (Backend::argmax_rows), or `n` where a slice saw a NaN or an infinity or the largest is -inf; the id `skip` is passed over, `n` for none.
 // Every step keeps the larger value and the lower id of equal values, so the id is the CPU's in any reduction order.
 __device__ inline void argmax_pick(float& v, unsigned& id, float ov, unsigned oid) {
