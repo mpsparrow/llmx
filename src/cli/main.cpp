@@ -94,6 +94,7 @@ struct ExecOptions {
     uint64_t expert_cache = 0;    // the most device bytes for slots of those experts, which every step reads them through; 0 none
     infer::LoadMode load_mode{};  // how weights are read; the default is the loader's first mode
     bool generic_kernels = false; // --kernels generic: the generic kernels on every device in place of its kernel set
+    bool relaxed_numerics = false; // --numerics relaxed: permit reordered prompt tiles with their own frozen HF budget
     infer::LookupStorage lookup_storage = infer::LookupStorage::automatic; // bounded lookup table storage policy
     bool verbose = false;         // the prompt token count, the thread counts, a split's plan, progress, generate's KV line and perplexity's per-window lines
     std::string chat_template_file; // --chat-template-file of the commands that render a chat template, whose text replaces the model's (ModelOptions::chat_template)
@@ -564,6 +565,11 @@ bool exec_flag(int argc, char** argv, int& i, ExecOptions& exec, bool batch_thre
         if (v != "default" && v != "generic") throw UsageError(a + ": expected default or generic, got '" + v + "'");
         exec.generic_kernels = v == "generic";
     }
+    else if (f == "--numerics") {
+        const std::string v = flag_value(argc, argv, i, a);
+        if (v != "exact" && v != "relaxed") throw UsageError(a + ": expected exact or relaxed, got '" + v + "'");
+        exec.relaxed_numerics = v == "relaxed";
+    }
     else if (f == "--lookup-storage") exec.lookup_storage = lookup_storage_arg(argc, argv, i, a);
     else if (f == "--dtype") {
         const std::string value = flag_value(argc, argv, i, a);
@@ -636,6 +642,7 @@ std::unique_ptr<infer::LoadedModel> open_model(const std::string& path, const Ex
     if (watch) watch({"devices"});
     auto backends = shared.empty() ? backend::make_backends(specs, profiled != nullptr || timed) : shared;
     for (auto& b : backends) b->generic_kernels(exec.generic_kernels);
+    for (auto& b : backends) b->relaxed_numerics(exec.relaxed_numerics);
     // Beside the placement a command prints, so a quiet command stays quiet.
     if (exec.tensor_width > 1 && (progress || show_plan)) report_groups(specs, backends, (size_t)exec.tensor_width);
     if (show_plan)
@@ -885,18 +892,22 @@ void Drafts::attach(const infer::LoadedModel& loaded, const ExecOptions& exec, b
     proposer = std::make_unique<infer::spec::DraftModel>(*beside->model, lookup_first);
 }
 
+// The history a prompt's command holds, which the fit budgets in place of the context (PlacementRequest::histories): the text's tokens, raw or in the chat template, encoded into `ids`, and `more` after them.
+// An image prompt has none, since its tokens are known only once its encoder reads it, so its fit budgets the whole context.
+std::function<size_t(const infer::LoadedModel&)> prompt_history(const std::string& prompt, bool as_chat, bool images, size_t more, std::vector<uint32_t>& ids) {
+    if (images) return {};
+    return [&prompt, as_chat, more, &ids](const infer::LoadedModel& l) {
+        ids = l.tok->encode(as_chat ? chat_prompt(l.chat, prompt) : prompt);
+        return ids.size() + more;
+    };
+}
+
 int cmd_generate(const std::string& model_path, const std::string& prompt, bool as_chat, const infer::GenParams& gp, const ExecOptions& exec,
                  Drafts& drafts, const Images& images = {}) {
     const std::vector<std::string> image_bytes = images.read("generate");
     const bool progress = show_progress(exec);
-    // A text prompt's history is its tokens and -n more, which the fit budgets in place of the context; an image's tokens are known only once its encoder reads it.
     std::vector<uint32_t> text_ids;
-    std::function<size_t(const infer::LoadedModel&)> history;
-    if (image_bytes.empty())
-        history = [&](const infer::LoadedModel& l) {
-            text_ids = l.tok->encode(as_chat ? chat_prompt(l.chat, prompt) : prompt);
-            return text_ids.size() + (size_t)gp.max_tokens;
-        };
+    const auto history = prompt_history(prompt, as_chat, !image_bytes.empty(), (size_t)gp.max_tokens, text_ids);
     const auto loaded = open_model(model_path, exec, progress, exec.threads, drafts.logit_rows(), 0, exec.verbose, nullptr, 0, 0, false, 0, drafts.mark_rows(), drafts.embedded, drafts.file, {},
                                    std::nullopt, {}, true, history, image_bytes.empty() ? std::string() : images.mmproj, images.max_tokens);
     bpe::Tokenizer& tok = *loaded->tok;
@@ -973,27 +984,38 @@ void show_pass_threads(const ExecOptions& exec, bool per_token, const infer::Mod
     if (exec.verbose) std::cerr << "threads: " << (per_token ? "decode " : "prefill ") << model.threads_available() << "\n";
 }
 
+// A logits run's model, opened as the flags ask, and the prompt it reads: the text's tokens, raw or in the chat template, or its turn with the images, then the ids the `then_ids` file lists.
+struct LogitsRun {
+    std::unique_ptr<infer::LoadedModel> loaded;
+    infer::ImagePrompt turn;
+};
+// The --then-ids file is read and its ids counted before the load, which budgets them, and checked against the model's vocabulary after it.
+LogitsRun open_logits(const std::string& model_path, const std::string& text, bool as_chat, const ExecOptions& exec, const std::string& then_ids, const Images& images) {
+    const std::vector<std::string> image_bytes = images.read("logits");
+    const std::string then_text = then_ids.empty() ? std::string() : read_text_file(then_ids, "logits");
+    LogitsRun run;
+    const auto history = prompt_history(text, as_chat, !image_bytes.empty(), token_ids(then_text, size_t(1) << 32).size(), run.turn.ids);
+    run.loaded = open_model(model_path, exec, false, exec.threads, 0, 0, exec.verbose, nullptr, 0, 0, false, 0, 0, false, {}, {}, std::nullopt, {},
+                            false, history, image_bytes.empty() ? std::string() : images.mmproj, images.max_tokens);
+    const infer::LoadedModel& loaded = *run.loaded;
+    loaded.chat.refuse_image_text(text);
+    if (!image_bytes.empty()) run.turn = image_turn(loaded, images, image_bytes, text);
+    const std::vector<uint32_t> more = token_ids(then_text, loaded.model->n_vocab());
+    run.turn.ids.insert(run.turn.ids.end(), more.begin(), more.end());
+    if (run.turn.ids.empty()) throw std::runtime_error("logits: empty prompt");
+    return run;
+}
+
 // These logits support the external correctness gate in docs/ROADMAP.md #8.
 int cmd_logits(const std::string& model_path, const std::string& text, bool as_chat,
                int topn, const ExecOptions& exec, const std::string& then_ids = "", size_t last = 0, bool per_token = false, const Images& images = {}) {
-    const std::vector<std::string> image_bytes = images.read("logits");
-    const auto loaded = open_model(model_path, exec, false, exec.threads, 0, 0, exec.verbose, nullptr, 0, 0, false, 0, 0, false, {}, {}, std::nullopt, {},
-                                   false, {}, image_bytes.empty() ? std::string() : images.mmproj, images.max_tokens);
-    bpe::Tokenizer& tok = *loaded->tok;
-    infer::Model& model = *loaded->model;
+    const LogitsRun opened = open_logits(model_path, text, as_chat, exec, then_ids, images);
+    infer::LoadedModel& loaded = *opened.loaded;
+    infer::Model& model = *loaded.model;
+    const infer::ImagePrompt& turn = opened.turn;
+    const std::vector<uint32_t>& ids = turn.ids;
 
     show_pass_threads(exec, per_token, model);
-
-    infer::ImagePrompt turn;
-    loaded->chat.refuse_image_text(text);
-    if (!image_bytes.empty()) turn = image_turn(*loaded, images, image_bytes, text);
-    else turn.ids = tok.encode(as_chat ? chat_prompt(loaded->chat, text) : text);
-    std::vector<uint32_t>& ids = turn.ids;
-    if (!then_ids.empty()) {
-        const std::vector<uint32_t> more = token_ids(read_text_file(then_ids, "logits"), model.n_vocab());
-        ids.insert(ids.end(), more.begin(), more.end());
-    }
-    if (ids.empty()) throw std::runtime_error("logits: empty prompt");
 
     // Ranked by the top list the server's log-probabilities take, a tie to the lower id; the values printed are the raw logits.
     auto top = [&](const float* logits) { return infer::top_logprobs(logits, model.n_vocab(), 0.0, (size_t)topn); };
@@ -1021,7 +1043,7 @@ int cmd_logits(const std::string& model_path, const std::string& text, bool as_c
     }
     if (!last)
         for (const auto& t : top(lp)) printf("%u %.6f\n", t.id, lp[t.id]);
-    matrix_record(*loaded);
+    matrix_record(loaded);
     return 0;
 }
 
@@ -1793,6 +1815,8 @@ bool print_usage(const std::string& command, std::ostream& out) {
             << "  --load-mode M           How weights are read: auto, mapped or direct (default: " << infer::load_mode_name(defaults.load_mode) << ")\n"
             << "  --kernels K             default or generic: generic runs the generic kernels on every device in place\n"
             << "                          of its kernel set, the reference; both give the same bits (default: default)\n"
+            << "  --numerics WHICH        exact or relaxed: exact (default) keeps the reference sum order bit for bit;\n"
+            << "                          relaxed enables reordered prompt tiles with their own frozen HF budget\n"
             << "\nA count of tokens may end in k (1024) or m (1048576), as in 32k.\n";
     };
     if (command == "chat" || command == "generate") {

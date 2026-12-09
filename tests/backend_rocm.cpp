@@ -479,6 +479,58 @@ twin_checks::Bits& bits(Backend& g) {
     b.caps = rocm_caps(g);
     return b;
 }
+// The 16-bit and wide tiles' checks: default numerics keeps BF16 prompts on the exact rows (bit-identical to F32) at every extent;
+// --numerics relaxed enables llmx_bf16_tile_wide from stand_in_rows_from with per-prompt extent invariance.
+void tile_checks(Backend& g) {
+    DeviceProfile& profile = rocm_profile(g);
+    const size_t keep = profile.stand_in_rows_from;
+    profile.stand_in_rows_from = 2;
+    g.relaxed_numerics(false);
+    bits(g).half_tile(g, false, false);
+    g.relaxed_numerics(true);
+    bits(g).half_tile(g, false, true);
+    g.relaxed_numerics(false);
+    bits(g).wide_tile(g);
+    profile.stand_in_rows_from = keep;
+    const size_t nin = 64, nout = 65, rows = std::max<size_t>(keep, 2);
+    std::vector<uint8_t> w(nin * nout * 2, 0);
+    for (size_t i = 0; i < nin * nout; ++i) w[2 * i + 1] = uint8_t(0x3c + i % 3);
+    const std::vector<float> x = row_classes::values(nin * rows, 91u);
+    auto wb = g.adopt(w.data(), w.size()), xb = g.adopt(x.data(), x.size() * 4), yb = g.alloc(nout * rows * 4), yf = g.alloc(nout * rows * 4);
+    const WeightView wt{quant::GGML_TYPE_BF16, {wb.get(), 0}};
+    // Default (exact) numerics: never launches llmx_bf16_tile_wide even at stand_in_rows_from, bit-identical to F32.
+    rocm_take_launches(g);
+    g.matmul(wt, {xb.get(), 0}, {yb.get(), 0}, nin, nout, rows, {}, Dtype::f16);
+    const auto exact_ran = rocm_take_launches(g);
+    require(!exact_ran.count("llmx_bf16_tile_wide") && exact_ran.count("llmx_matmul_rows_bf16") == 1,
+            "a BF16 call of " + std::to_string(rows) + " rows keeps the exact rows under default numerics");
+    g.matmul(wt, {xb.get(), 0}, {yf.get(), 0}, nin, nout, rows, {}, Dtype::f32);
+    require(std::memcmp(read(g, *yb, nout * rows).data(), read(g, *yf, nout * rows).data(), nout * rows * 4) == 0,
+            "a BF16 call of " + std::to_string(rows) + " rows under default numerics matches F32 bit for bit");
+    // Relaxed numerics: takes llmx_bf16_tile_wide from stand_in_rows_from and keeps shorter prompts exact.
+    g.relaxed_numerics(true);
+    for (const size_t n : {rows - 1, rows}) {
+        if (n < 2) continue;
+        rocm_take_launches(g);
+        g.matmul(wt, {xb.get(), 0}, {yb.get(), 0}, nin, nout, n, {}, Dtype::f16);
+        require(rocm_take_launches(g).count("llmx_bf16_tile_wide") == (n >= keep ? 1u : 0u), "a BF16 call of " + std::to_string(n) + " rows takes the wide tile under relaxed numerics from stand_in_rows_from " + std::to_string(keep));
+    }
+    const size_t a = keep - 1, b = keep + 8;
+    if (a < 2) { g.relaxed_numerics(false); return; }
+    const std::vector<float> xs = row_classes::values(nin * (a + b), 92u);
+    auto xab = g.adopt(xs.data(), xs.size() * 4), yab = g.alloc(nout * (a + b) * 4), ya = g.alloc(nout * a * 4), ylong = g.alloc(nout * b * 4);
+    const RowRun both[2] = {{a, a}, {a + b, b}}, short_run[1] = {{a, a}}, long_run[1] = {{b, b}};
+    rocm_take_launches(g);
+    g.matmul(wt, {xab.get(), 0}, {yab.get(), 0}, nin, nout, a + b, {both, 2}, Dtype::f16);
+    const auto ran = rocm_take_launches(g);
+    require(ran.count("llmx_bf16_tile_wide") == 1 && ran.count("llmx_matmul_rows_bf16") == 1, "BF16 prompts of extents " + std::to_string(a) + " and " + std::to_string(b) + " in one call take the exact rows and the wide tile under relaxed numerics");
+    g.matmul(wt, {xab.get(), 0}, {ya.get(), 0}, nin, nout, a, {short_run, 1}, Dtype::f16);
+    g.matmul(wt, {xab.get(), a * nin}, {ylong.get(), 0}, nin, nout, b, {long_run, 1}, Dtype::f16);
+    const std::vector<float> all = read(g, *yab, nout * (a + b)), alone_a = read(g, *ya, nout * a), alone_b = read(g, *ylong, nout * b);
+    require(std::memcmp(all.data(), alone_a.data(), alone_a.size() * 4) == 0, "a BF16 prompt of extent " + std::to_string(a) + " beside a longer one is the prompt alone, bit for bit");
+    require(std::memcmp(all.data() + a * nout, alone_b.data(), alone_b.size() * 4) == 0, "a BF16 prompt of extent " + std::to_string(b) + " beside a shorter one is the prompt alone, bit for bit");
+    g.relaxed_numerics(false);
+}
 // The routed experts' checks (moe_checks.hpp) at this device's wave, with ROCm's launches and routed-build filter.
 moe_checks::Moe& moe() {
     static moe_checks::Moe m{rocm_device(used[0]).caps.subgroup_size, rocm_take_launches, rocm_route_only, require};
@@ -2418,17 +2470,17 @@ void moe_step_bits(Backend& g) {
             g.write(*b, 0, m.data(), m.size());
             return b;
         };
-        // At Flash-Next's shape also a width of 17 blocks, an odd count the fused step refuses for either down type.
+        // At Flash-Next's shape also odd block counts, 17 and 5 (its member's width at --tensor-width 4), which the fused step takes unless the routed down is Q8_0.
         const bool flash = nin == 2560 && ne == 512 && k == 10;
         // At Qwen3.6-35B-A3B's shape the widths of whole Q5_K blocks, 16 lane units and 8.
         std::vector<size_t> widths = nin == 2048 ? std::vector<size_t>{512, 256, 128} : std::vector<size_t>{320, 640};
-        if (flash) widths.push_back(544);
+        if (flash) widths.insert(widths.end(), {544, 160});
         for (const size_t ff : widths)
             for (const uint32_t gt : {quant::GGML_TYPE_Q4_K, quant::GGML_TYPE_Q5_K, quant::GGML_TYPE_Q6_K, quant::GGML_TYPE_Q4_0, quant::GGML_TYPE_Q5_1, quant::GGML_TYPE_Q8_0})
                 for (const uint32_t dt : {quant::GGML_TYPE_Q5_1, quant::GGML_TYPE_Q8_0, quant::GGML_TYPE_Q5_K, quant::GGML_TYPE_Q6_K, quant::GGML_TYPE_Q4_0, quant::GGML_TYPE_Q4_K})
                     for (const bool typed_shared : {false, true})
                         for (const Dtype dtype : {Dtype::int8, Dtype::f16}) {
-                            if (ff == 544 && gt != quant::GGML_TYPE_Q4_K) continue;
+                            if ((ff == 544 || ff == 160) && gt != quant::GGML_TYPE_Q4_K) continue;
                             // Four blocks (ff 128) for the Q8_0 down alone, whose 16-lane build then holds half blocks past the row.
                             if (ff == 128 && dt != quant::GGML_TYPE_Q8_0) continue;
                             // A down's rows hold whole blocks of its type, so a K-type down has no row of 320 or 640 values in any file.
@@ -2501,8 +2553,8 @@ void moe_step_bits(Backend& g) {
                             const bool q8n = dtype == Dtype::int8 && !typed_shared && gt == quant::GGML_TYPE_Q8_0 && nin == 2048;
                             const std::string up = q8n ? step_name("up", gt) + "_n" : step_name("up", gt) + (dtype == Dtype::f16 ? "16" : ""),
                                               down = rows1 ? step_name("down1", dt) : p16 ? step_name("down", dt) + "_p16" : step_name("down", dt) + (dtype == Dtype::f16 ? "16" : "");
-                            // An odd block count (544) runs the base's ops, and so does every step at f16, which keeps main's ops until its builds match them.
-                            if (fused && ff != 544 && dtype == Dtype::int8) {
+                            // An odd block count runs the base's ops under a routed Q8_0 down, and so does every step at f16, which keeps main's ops until its builds match them.
+                            if (fused && (ff / 32 % 2 == 0 || dt != quant::GGML_TYPE_Q8_0) && dtype == Dtype::int8) {
                                 require(step.size() == 3 && step.count(route) && (step.count(up) || (!q8n && step.count(up + "_w"))) && step.count(down), "moe_step is the three fused launches, " + at);
                                 require(unkept.size() == 3 && unkept.count(route) && twins == 0, "with h's twin not kept the route launch makes it, " + at);
                             } else {
@@ -3936,6 +3988,137 @@ void fused_norm_rope_kv(Backend& g) {
                 ok = ok && same(outs[0][0], outs[1][0]) && same(outs[0][1], outs[1][1]) && caches[0][0] == caches[1][0] && caches[0][1] == caches[1][1];
             }
     require(ok, "the fused norm_rope_kv gives q, k and both KV sides of the ops one at a time, bit for bit");
+}
+
+// Fused norm_rope_kv_aux against the base's separate norm_rope_partial + kv_write + write_aux: bit for bit on Q, K, IQ, KV caches, and auxiliary storage, in one launch.
+void fused_norm_rope_kv_aux(Backend& g) {
+    const size_t n_head = 8, n_head_kv = 1, dim = 256, n_head_iq = 4, iq_dim = 128, rope_dim = 64, half = rope_dim / 2, aux_w = 128, ctx = 256;
+    const size_t qw = n_head * dim, raw_w = 2 * qw, kvw = n_head_kv * dim, iqw = n_head_iq * iq_dim;
+    const std::vector<float> cosv = row_classes::values(ctx * half, 61), sinv = row_classes::values(ctx * half, 62);
+    const std::vector<float> qwt = row_classes::values(dim, 63), kwt = row_classes::values(dim, 64), iqwt = row_classes::values(iq_dim, 65);
+    bool ok = true;
+    for (KVType kt : {KVType::f16, KVType::f32})
+        for (bool with_iq : {false, true})
+            for (size_t rows_each : {size_t(1), size_t(3)}) {
+                const size_t total = rows_each * 2;
+                const std::vector<float> raw = row_classes::values(total * raw_w, 66, 3.0f), k = row_classes::values(total * kvw, 67, 3.0f),
+                                         v = row_classes::values(total * kvw, 68), iq = row_classes::values(total * iqw, 69, 3.0f),
+                                         aux = row_classes::values(total * aux_w, 70);
+                auto cb = g.adopt(cosv.data(), cosv.size() * 4), sb = g.adopt(sinv.data(), sinv.size() * 4);
+                auto qwb = g.adopt(qwt.data(), qwt.size() * 4), kwb = g.adopt(kwt.data(), kwt.size() * 4), iqwb = g.adopt(iqwt.data(), iqwt.size() * 4);
+                std::vector<float> outs[2][3];
+                std::vector<uint8_t> caches[2][3];
+                for (int fused = 0; fused < 2; ++fused) {
+                    auto rawb = g.adopt(raw.data(), raw.size() * 4), qb = g.alloc(total * qw * 4);
+                    auto kb = g.adopt(k.data(), k.size() * 4), vb = g.adopt(v.data(), v.size() * 4);
+                    auto iqb = g.adopt(iq.data(), iq.size() * 4), auxb = g.adopt(aux.data(), aux.size() * 4);
+                    auto st = g.kv_alloc(1, n_head_kv, dim, 512, kt, kt, {aux_w}, {AuxiliaryPool{4, aux_w}});
+                    infer::BlockPool pool;
+                    pool.configure(st->max_blocks());
+                    infer::KVSequence s1(&pool, g.kv_layout().block_tokens), s2(&pool, g.kv_layout().block_tokens);
+                    for (infer::KVSequence* s : {&s1, &s2}) { s->prepare(19); s->commit(); }
+                    s1.prepare(rows_each); s2.prepare(rows_each);
+                    const KVView views[2] = {s1.view(st.get()), s2.view(st.get())};
+                    std::vector<uint32_t> pos(total);
+                    for (size_t r = 0; r < total; ++r) pos[r] = (uint32_t)(19 + r % rows_each + 5 * (r / rows_each));
+                    const Backend::NormRopeKvAux arg{
+                        {qb.get(), 0}, {rawb.get(), 0}, raw_w, 2 * dim, n_head, dim, {qwb.get(), 0},
+                        {kb.get(), 0}, {vb.get(), 0}, n_head_kv, {kwb.get(), 0},
+                        with_iq ? Slice{iqb.get(), 0} : Slice{}, with_iq ? n_head_iq : size_t(0), iq_dim, with_iq ? CSlice{iqwb.get(), 0} : CSlice{},
+                        {auxb.get(), 0}, rope_dim, 1e-6f, {cb.get(), 0}, {sb.get(), 0}, pos.data(), RopeStreams{}};
+                    rocm_take_launches(g);
+                    if (fused) g.norm_rope_kv_aux(arg, total, 0, views, 2);
+                    else g.Backend::norm_rope_kv_aux(arg, total, 0, views, 2);
+                    const auto ran = rocm_take_launches(g);
+                    if (fused)
+                        ok = ok && ran.count("llmx_norm_rope_kv_aux") && ran.at("llmx_norm_rope_kv_aux") == 1 && !ran.count("llmx_norm_rope") && !ran.count("llmx_kv_write");
+                    outs[fused][0] = read(g, *qb, total * qw);
+                    outs[fused][1] = read(g, *kb, total * kvw);
+                    outs[fused][2] = read(g, *iqb, total * iqw);
+                    auto* bs = dynamic_cast<BlockKVStorage*>(st.get());
+                    for (int side = 0; side < 3; ++side) {
+                        const Buffer& buf = side == 0 ? *bs->k_buffer(0) : side == 1 ? *bs->v_buffer(0) : *bs->auxiliary_buffer(0);
+                        caches[fused][side].resize(buf.size());
+                        g.read(buf, 0, caches[fused][side].data(), buf.size());
+                    }
+                    s1.abort(); s2.abort();
+                }
+                ok = ok && same(outs[0][0], outs[1][0]) && same(outs[0][1], outs[1][1]) && same(outs[0][2], outs[1][2]) &&
+                     caches[0][0] == caches[1][0] && caches[0][1] == caches[1][1] && caches[0][2] == caches[1][2];
+            }
+    require(ok, "the fused norm_rope_kv_aux matches separate norm_rope_partial + kv_write + auxiliary bit for bit in one launch");
+}
+
+// Gated sparse attention against sparse_attention + sigmoid_mul: bit-identical output and kept activation twin, with zero llmx_sigmoid_mul launches when split-merged.
+void gated_sparse_attention_bits(Backend& g) {
+    bool ok = true;
+    for (int head_dim : {128, 256})
+        for (size_t rows : {size_t(1), size_t(3)})
+            for (size_t stride : {size_t(300), size_t(64)}) {
+                const int n_head = 8, n_head_kv = 1;
+                const size_t qw = (size_t)n_head * (size_t)head_dim, kvw = (size_t)n_head_kv * (size_t)head_dim, hist = 320;
+                const std::vector<float> kh = row_classes::values(hist * kvw, 71), vh = row_classes::values(hist * kvw, 72);
+                const std::vector<float> qv = row_classes::values(rows * qw, 73), raw = row_classes::values(rows * 2 * qw, 74, 2.0f);
+                const std::vector<float> w_out = row_classes::values(16 * qw, 75);
+                std::vector<uint8_t> wq8(quant::row_bytes(quant::GGML_TYPE_Q8_0, qw, 16));
+                quant::quantize_row_q8_0(w_out.data(), wq8.data(), qw * 16 / 32);
+                std::vector<uint32_t> ids(rows * stride, 0xffffffffu);
+                for (size_t r = 0; r < rows; ++r)
+                    for (size_t i = 0; i < std::min(stride, hist - 5); ++i) ids[r * stride + i] = (uint32_t)i;
+                auto st = g.kv_alloc(1, (size_t)n_head_kv, (size_t)head_dim, 512, KVType::f16, KVType::f16);
+                infer::BlockPool pool;
+                pool.configure(st->max_blocks());
+                infer::KVSequence seq(&pool, g.kv_layout().block_tokens);
+                seq.prepare(hist);
+                const KVView init = seq.view(st.get());
+                auto khb = g.adopt(kh.data(), kh.size() * 4), vhb = g.adopt(vh.data(), vh.size() * 4);
+                g.kv_write(0, &init, 1, {khb.get(), 0}, {vhb.get(), 0});
+                seq.commit();
+                seq.prepare(rows);
+                const KVView view = seq.view(st.get());
+                auto qb = g.adopt(qv.data(), qv.size() * 4), ib = g.adopt(ids.data(), ids.size() * 4), rawb = g.adopt(raw.data(), raw.size() * 4);
+                auto ob1 = g.alloc(rows * qw * 4), ob2 = g.alloc(rows * qw * 4), yb1 = g.alloc(rows * 16 * 4), yb2 = g.alloc(rows * 16 * 4);
+                auto wb = g.adopt(wq8.data(), wq8.size());
+                const WeightView wv{quant::GGML_TYPE_Q8_0, {wb.get(), 0}};
+                const Backend::OutputGate gate{{rawb.get(), (size_t)head_dim}, rows, 2 * qw, 2 * (size_t)head_dim, {}};
+
+                g.sparse_attention({qb.get(), 0}, 0, &view, 1, {ib.get(), 0}, stride, {ob1.get(), 0}, n_head, n_head_kv, head_dim);
+                g.sigmoid_mul({ob1.get(), 0}, {ob1.get(), 0}, gate.gate, rows, (size_t)n_head, (size_t)head_dim, gate.stride, gate.head_stride);
+                g.matmul(wv, {ob1.get(), 0}, {yb1.get(), 0}, qw, 16, rows, {}, Dtype::int8);
+
+                rocm_take_launches(g);
+                g.gated_sparse_attention({qb.get(), 0}, 0, &view, 1, {ib.get(), 0}, stride, {ob2.get(), 0}, n_head, n_head_kv, head_dim, gate);
+                const auto ran = rocm_take_launches(g);
+                g.matmul(wv, {ob2.get(), 0}, {yb2.get(), 0}, qw, 16, rows, {}, Dtype::int8);
+                const auto after = rocm_take_launches(g);
+
+                const std::string mk = head_dim == 256 ? "llmx_sparse_attention_vec_merge256_gated" : "llmx_sparse_attention_vec_merge_gated";
+                if (stride > 256)
+                    ok = ok && ran.count(mk) && ran.at(mk) == 1 && !ran.count("llmx_sigmoid_mul") && !after.count("llmx_twin8");
+                ok = ok && same(read(g, *ob1, rows * qw), read(g, *ob2, rows * qw)) && same(read(g, *yb1, rows * 16), read(g, *yb2, rows * 16));
+                seq.abort();
+            }
+    require(ok, "gated_sparse_attention matches sparse_attention + sigmoid_mul and its kept int8 twin bit for bit");
+}
+
+// Grouped one-row BF16 matmul_group against separate matmul calls: bit for bit in one llmx_matmul_group_bf16 launch.
+void grouped_bf16_1row_bits(Backend& g) {
+    const size_t nin = 2048, n0 = 512, n1 = 128;
+    const std::vector<float> xv = row_classes::values(nin, 81), w0f = row_classes::values(n0 * nin, 82), w1f = row_classes::values(n1 * nin, 83);
+    std::vector<uint16_t> w0(n0 * nin), w1(n1 * nin);
+    for (size_t i = 0; i < w0.size(); ++i) w0[i] = f32_to_bf16(w0f[i]);
+    for (size_t i = 0; i < w1.size(); ++i) w1[i] = f32_to_bf16(w1f[i]);
+    auto xb = g.adopt(xv.data(), xv.size() * 4), w0b = g.adopt(w0.data(), w0.size() * 2), w1b = g.adopt(w1.data(), w1.size() * 2);
+    auto y0a = g.alloc(n0 * 4), y1a = g.alloc(n1 * 4), y0b = g.alloc(n0 * 4), y1b = g.alloc(n1 * 4);
+    const WeightView wv0{quant::GGML_TYPE_BF16, {w0b.get(), 0}}, wv1{quant::GGML_TYPE_BF16, {w1b.get(), 0}};
+    g.matmul(wv0, {xb.get(), 0}, {y0a.get(), 0}, nin, n0, 1, {}, Dtype::int8);
+    g.matmul(wv1, {xb.get(), 0}, {y1a.get(), 0}, nin, n1, 1, {}, Dtype::int8);
+    rocm_take_launches(g);
+    g.matmul_group({{wv0, {y0b.get(), 0}, n0}, {wv1, {y1b.get(), 0}, n1}}, {xb.get(), 0}, nin, 1, {}, Dtype::int8);
+    const auto ran = rocm_take_launches(g);
+    const bool ok = ran.count("llmx_matmul_group_bf16") && ran.at("llmx_matmul_group_bf16") == 1 && !ran.count("llmx_matmul_bf16") &&
+                    same(read(g, *y0a, n0), read(g, *y0b, n0)) && same(read(g, *y1a, n1), read(g, *y1b, n1));
+    require(ok, "one-row BF16 matmul_group matches separate matmul calls bit for bit in one launch");
 }
 
 // Attention's output twin: a product of the output gives the bits of a product of its copy, whose twin llmx_twin8 or llmx_twin16 makes, at one split and at several, and with a row on the tile kernel, which writes none.
@@ -8183,7 +8366,7 @@ int main(int argc, char** argv) {
             sparse_dense_route(*g);
             sparse_dense_mixed(*g);
             attention_tiles::check(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g));
-            attention_tiles::check_long(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g));
+            attention_tiles::check_long(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g)); attention_tiles::check_full(*g, rocm_take_launches, require);
             tile_twin(*g);
             std::cout << (failures ? "backend-rocm tiles: FAIL\n" : "backend-rocm tiles: PASS\n");
             return failures ? 1 : 0;
@@ -8208,12 +8391,14 @@ int main(int argc, char** argv) {
             attention_chunks(*g);
             sparse_dense_route(*g);
             sparse_dense_mixed(*g);
+            fused_norm_rope_kv_aux(*g);
+            gated_sparse_attention_bits(*g);
             attention_tiles::check(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g));
-            attention_tiles::check_long(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g));
+            attention_tiles::check_long(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g)); attention_tiles::check_full(*g, rocm_take_launches, require);
             tile_twin(*g);
             dspine_checks::window(*g, *c, rocm_take_launches, require);
             vec_bits(*g);
-            ds4::sparse_grouped(*g, rocm_caps, rocm_take_launches, require);
+            ds4::sparse_grouped(*g, rocm_caps, rocm_profile, rocm_take_launches, require);
             std::cout << (failures ? "backend-rocm attention: FAIL\n" : "backend-rocm attention: PASS\n");
             return failures ? 1 : 0;
         }
@@ -8260,8 +8445,8 @@ int main(int argc, char** argv) {
             exact_rows(*g);
             staged_rows_bits(*g);
             f32_group_bits(*g);
-            bits(*g).half_tile(*g, false);
-            bits(*g).wide_tile(*g);
+            grouped_bf16_1row_bits(*g);
+            tile_checks(*g);
             twin_types(*g, *c);
             biased_edges(*g);
             bits(*g).q8_decode_bits(*g);
@@ -8281,6 +8466,7 @@ int main(int argc, char** argv) {
         exact_rows(*g);
         staged_rows_bits(*g);
         f32_group_bits(*g);
+        grouped_bf16_1row_bits(*g);
         normed_product_launches(*g);
         q4k_tile8(*g);
         q4k_tile8_wide(*g);
@@ -8295,8 +8481,7 @@ int main(int argc, char** argv) {
         query_mix_norm_planes(*g);
         normed_gate_mix_steps(*g);
         conv_ring_paths(*g);
-        bits(*g).half_tile(*g, false);
-        bits(*g).wide_tile(*g);
+        tile_checks(*g);
         twin_types(*g, *c);
         biased_edges(*g);
         set_tile(*g);
@@ -8327,6 +8512,8 @@ int main(int argc, char** argv) {
         moe().combine4(*g);
         pair_rows_bits(*g);
         fused_norm_rope_kv(*g);
+        fused_norm_rope_kv_aux(*g);
+        gated_sparse_attention_bits(*g);
         attention_twins(*g, Dtype::f16);
         attention_twins(*g, Dtype::int8);
         gated_attention_bits(*g, Dtype::f16);
@@ -8338,12 +8525,12 @@ int main(int argc, char** argv) {
         sparse_dense_route(*g);
         sparse_dense_mixed(*g);
         attention_tiles::check(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g));
-        attention_tiles::check_long(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g));
+        attention_tiles::check_long(*g, rocm_take_launches, require, tile_halves(*g), tile256_halves(*g)); attention_tiles::check_full(*g, rocm_take_launches, require);
         tile_twin(*g);
         dspine_checks::window(*g, *c, rocm_take_launches, require);
         dspine_checks::ops(*g, *c, require, {1, 4, 1}); dspine_checks::dflash2_ops(*g, *c, require, 0, 1);
         vec_bits(*g);
-        ds4::sparse_grouped(*g, rocm_caps, rocm_take_launches, require);
+        ds4::sparse_grouped(*g, rocm_caps, rocm_profile, rocm_take_launches, require);
         pass_args(*g);
         twin_checks::kernel_times(*rocm_backend(0, true), *g, rocm_take_launches, require);
         twin_checks::host_stall(*rocm_backend(0, true), rocm_profile, rocm_delay_launches, require);

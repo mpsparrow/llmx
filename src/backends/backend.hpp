@@ -970,6 +970,8 @@ public:
     virtual void unordered(bool on) { (void)on; }
     // Whether a device runs the generic kernels and the file's weight layouts in place of its kernel set (--kernels generic), the reference path; a set gives its bits.
     virtual void generic_kernels(bool on) { (void)on; }
+    // Whether a device may run reordered prompt tiles with their own frozen HF budget (--numerics relaxed); default exact keeps the exact sum order.
+    virtual void relaxed_numerics(bool on) { (void)on; }
 
     // The generated tokens a decode pass's products read each weight once for, past which another row costs a weight read of its own: what drafts ride on beside other requests' rows (docs/SPECULATIVE.md, section 3).
     virtual size_t decode_columns() const { return 1; }
@@ -1290,12 +1292,12 @@ public:
                                   size_t /*dense*/ = 0) {
         lacks(Op::sparse_attention);
     }
-    // mi50-qwen4: sparse_attention, then the output gate g on its output (sigmoid_mul), which a device may apply in the attention's last
-    // store with sigmoid_mul's values (GPU backend: llmx_sparse_attention_vec_merge256_gated).
-    virtual void sparse_attention_gated(CSlice q, size_t layer, const KVView* views, size_t n_views, CSlice ids, size_t id_stride, Slice out, int n_head, int n_head_kv,
-                                        int head_dim, size_t groups, size_t block_size, size_t dense, const OutputGate& g) {
-        sparse_attention(q, layer, views, n_views, ids, id_stride, out, n_head, n_head_kv, head_dim, groups, block_size, dense);
-        sigmoid_mul(out, out, g.gate, g.rows, (size_t)n_head, (size_t)head_dim, g.stride, g.head_stride, g.runs);
+    // Sparse attention whose output is then gated in place by sigmoid_mul over g.rows rows, matching gated_attention; a backend may fuse the gate and its activation twin into the merge.
+    virtual void gated_sparse_attention(CSlice Q, size_t layer, const KVView* views, size_t n_views, CSlice ids, size_t id_stride, Slice out,
+                                        int n_head, int n_head_kv, int head_dim, const OutputGate& g,
+                                        size_t groups = 1, size_t block_size = 1, size_t dense = 0) {
+        sparse_attention(Q, layer, views, n_views, ids, id_stride, out, n_head, n_head_kv, head_dim, groups, block_size, dense);
+        output_gate(out, (size_t)n_head, (size_t)head_dim, g);
     }
 
     // dst[i] = src[i] * rsqrt(mean(src^2) + eps) * w[i]  (RMS norm), the one-row case of rms_norm_rows.
@@ -1319,36 +1321,6 @@ public:
         lacks(Op::norm_rope_partial);
     }
 
-    // mi50-qwen4: a QSA layer's partial norm-ropes (q from its raw rows, which hold each head beside its gate; k and, where i_heads is not
-    // 0, the indexer's q in place) and its KV write with the indexer's key as the auxiliary rows, as the ops below compute them in this order; a device
-    // may run them as one launch (GPU backend: llmx_qsa_prep) with the same values.
-    struct QsaPrep {
-        Slice query;
-        CSlice raw;
-        size_t n_head, head_dim;
-        CSlice q_w;
-        Slice k;
-        CSlice v;
-        size_t n_head_kv;
-        CSlice k_w;
-        Slice iq;
-        size_t i_heads, i_dim;
-        CSlice iq_w;
-        size_t rope_dim;
-        float eps;
-        CSlice cos, sin;
-        const uint32_t* pos;
-        RopeStreams streams;
-        CSlice aux;
-    };
-    virtual void qsa_prep(const QsaPrep& a, size_t rows, size_t layer, const KVView* views, size_t n_views) {
-        const size_t H = a.n_head, D = a.head_dim, HK = a.n_head_kv, IH = a.i_heads, I = a.i_dim, R = a.rope_dim;
-        norm_rope_partial(a.query, a.raw, rows, 2 * H * D, 2 * D, H, D, R, a.q_w, a.eps, a.cos, a.sin, a.pos, backend::RopeForm{}, a.streams);
-        norm_rope_partial(a.k, a.k, rows, HK * D, D, HK, D, R, a.k_w, a.eps, a.cos, a.sin, a.pos, backend::RopeForm{}, a.streams);
-        if (IH) norm_rope_partial(a.iq, a.iq, rows, IH * I, I, IH, I, R, a.iq_w, a.eps, a.cos, a.sin, a.pos, backend::RopeForm{}, a.streams);
-        kv_write(layer, views, n_views, a.k, a.v, a.aux);
-    }
-
     // Normalize and rotate q and k in place over the whole head, then write k and v into the views' KV blocks using the primitive ops' row layouts.
     // A device may fuse these consecutive ops; k must still hold its normalized, rotated rows afterward.
     struct RopeArgs {
@@ -1365,6 +1337,37 @@ public:
         norm_rope_partial(q, q, rows, q_stride, dim, n_head, dim, dim, q_w, rope.eps, rope.cos, rope.sin, rope.pos, backend::RopeForm{});
         norm_rope_partial(k, k, rows, kv_stride, dim, n_head_kv, dim, dim, k_w, rope.eps, rope.cos, rope.sin, rope.pos, backend::RopeForm{});
         kv_write(layer, views, n_views, k, v);
+    }
+    // Partial norm-rope on strided Q, dense K, and an optional indexer query (when n_head_iq > 0), plus kv_write with optional auxiliary rows.
+    struct NormRopeKvAux {
+        Slice q;
+        CSlice q_src;
+        size_t q_src_stride, q_src_head_stride;
+        size_t n_head, head_dim;
+        CSlice q_w;
+        Slice k;
+        CSlice v;
+        size_t n_head_kv;
+        CSlice k_w;
+        Slice iq;
+        size_t n_head_iq, iq_dim;
+        CSlice iq_w;
+        CSlice auxiliary;
+        size_t rope_dim;
+        float eps;
+        CSlice cos, sin;
+        const uint32_t* pos;
+        RopeStreams streams;
+    };
+    virtual void norm_rope_kv_aux(const NormRopeKvAux& a, size_t rows, size_t layer, const KVView* views, size_t n_views) {
+        norm_rope_partial(a.q, a.q_src, rows, a.q_src_stride, a.q_src_head_stride, a.n_head, a.head_dim, a.rope_dim,
+                          a.q_w, a.eps, a.cos, a.sin, a.pos, RopeForm{}, a.streams);
+        norm_rope_partial(a.k, a.k, rows, a.n_head_kv * a.head_dim, a.head_dim, a.n_head_kv, a.head_dim, a.rope_dim,
+                          a.k_w, a.eps, a.cos, a.sin, a.pos, RopeForm{}, a.streams);
+        if (a.n_head_iq)
+            norm_rope_partial(a.iq, a.iq, rows, a.n_head_iq * a.iq_dim, a.iq_dim, a.n_head_iq, a.iq_dim, a.rope_dim,
+                              a.iq_w, a.eps, a.cos, a.sin, a.pos, RopeForm{}, a.streams);
+        kv_write(layer, views, n_views, a.k, a.v, a.auxiliary);
     }
 
     // The vision encoder's ops (docs/VISION.md, section 3), which a backend declares through implements.

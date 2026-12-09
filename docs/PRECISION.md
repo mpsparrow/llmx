@@ -240,7 +240,7 @@ What each part of a forward pass computes in, on every backend; `--dtype` by bac
 
 Attention's softmax normaliser and its weighted sum of values are never one F32 chain over all keys.
 A weight far below the leading one, about 1.2e-8 of the total when one key scores 18 above the rest, is under half an ulp of a running sum near 1, so a single chain dropped every such product and a 1296-key image row lost about 1.5e-5.
-The CPU sums each KV cache block of 128 keys from zero and adds that partial to the total, the blocks at absolute positions so a decode row and a prompt row keep the same bits (Inkling-2's `attention_rel_sink` cuts its window the same way through the same helper, its sink added after the blocks), and the Vulkan flash kernel of non-causal 64- and 72-wide heads sums each staged tile of 16 keys from zero into a block total that starts from zero every 16 tiles (256 keys) and joins the running total at the block's end. ROCm and CUDA cut the keys into at most 16 chunks of at least 256 keys, each one chain, and merge the chunks.
+The CPU sums each KV cache block of 128 keys from zero and adds that partial to the total, the blocks at absolute positions so a decode row and a prompt row keep the same bits (Inkling-2's `attention_rel_sink` cuts its window the same way through the same helper, its sink added after the blocks), and the Vulkan flash kernel of non-causal 64- and 72-wide heads sums each staged tile of 16 keys from zero into a block total that starts from zero every 16 tiles (256 keys) and joins the running total at the block's end. ROCm and CUDA run non-causal 64-wide heads on the attention tile (`llmx_attention_tile64`), which sums each step of 32 keys from zero into a running sum that folds into a two-float total every 256 keys; their other views cut the keys into at most 16 chunks of at least 256 keys, each one chain, and merge the chunks.
 `llmx_attention_gated_shared256` deals the 64-key tiles to one part a compute unit, at most 64: a part's normaliser is a chain a lane, one key a tile, its values are one chain over its tiles, and the parts are merged.
 A view of at most one block keeps its bits, since its only partial is added to zero.
 `vision-ops` holds the CPU, and the device backends' vision checks each device, to 4e-6 (1 + |ref|) of a double softmax over 1296 and 4096 keys with one dominant key.
@@ -399,6 +399,12 @@ Round-to-nearest conversion includes subnormals and rounding to zero at underflo
 The backend repeatability tool, `tools/long_context_check.py`, accepts `--dtype auto|f16|bf16|f32|int8` and forwards it to prompt sizing, fresh generation and scoring on both backends. Its existing backend comparison margin is unchanged; that check is separate from file-exact HF depth acceptance.
 
 The earlier range implementation at 4fc70316 remains in history with its evidence. BF16 rounds activations and widens for F32 arithmetic; F16 uses qualified block-int16 paths or documented wider F32 paths. F16 checks cover the selected precision's range, and explicit F32 retains its original-input range checks. CPU and Vulkan advertise F16 before F32 in their native preference lists. The current evidence, remaining performance work and release state are recorded in [STATUS](STATUS.md).
+
+## 9b. Opt-in reordered prompt tiles (`--numerics relaxed`)
+
+The default mode (`--numerics exact`) preserves the exact F32 summation order on every model, so BF16 weights on ROCm and CUDA below sm_80 run the exact row kernels (`llmx_matmul_rows_bf16`) and remain bit-identical to `main` (including sparse-attention indexer projections at 16k+ context).
+Passing `--numerics relaxed` enables reordered F32-accumulation prompt tiles that keep exact weights and F32 sums in a faster tiled summation order, each gated by its own frozen HF budget:
+- **BF16 wide stand-in tile (`llmx_bf16_tile_wide`, HIP and CUDA below sm_80, prompt extent >= `DeviceProfile::stand_in_rows_from`):** Inkling-2-Mini 1080p vision encode stays within `3.32e-6` max error against HF float64 (frozen bound `9.37e-6`), and `twin_checks::wide_tile` holds outputs within the F32 double-sum error bound across subnormal, signed-zero, and large-magnitude BF16 weights.
 
 ## 10. Proposal: attention follows the dtype (2026-11-07, not approved)
 

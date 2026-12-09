@@ -466,6 +466,9 @@ inline void normalize_drafter(const gguf::GGUFModel& target, gguf::GGUFModel& si
     const auto is_ple = [&](const std::string& key) { return key.compare(0, (p + "ple.").size(), p + "ple.") == 0 || key == p + "embedding_length_per_layer_input"; };
     const bool side_ple = std::any_of(side.kv.begin(), side.kv.end(), [&](const auto& item) { return is_ple(item.first); });
     if (!side_ple) for (const auto& item : target.kv) if (is_ple(item.first)) normalized.push_back(item);
+    // A scalar key the export omits, such as expert_weights_norm, takes the target's value, the only one `check` admits where the export carries the key; an omitted array stays refused, as a per-block one has the export's own MTP entry.
+    for (const auto& item : target.kv)
+        if (!item.first.compare(0, p.size(), p) && item.second.vtype != gguf::V_ARRAY && !is_ple(item.first) && !side.find(item.first)) normalized.push_back(item);
     auto find = [&](const std::string& key) -> gguf::MetaValue* {
         for (auto& item : normalized) if (item.first == key) return &item.second;
         return nullptr;
@@ -1144,15 +1147,16 @@ private:
             s.b.kv_write(s.kv_layer, s.views, s.n_views, s.slot(conv), s.slot(value_gate));
             s.b.gated_attention(s.slot(query), s.kv_layer, s.views, s.n_views, s.slot(recurrent), int(H), int(HK), int(D), {gate, s.rows, 2 * H * D, 2 * D, s.runs});
         } else {
-            // mi50-qwen4: the q, k and (past whole()) indexer q norm-ropes and the KV write as one op (Backend::qsa_prep), the same values in the same order.
-            s.b.qsa_prep({s.slot(query), s.slot(raw), H, D, w[attn_q_norm].slice(), s.slot(conv), s.slot(value_gate), HK, w[attn_k_norm].slice(), s.slot(index_query),
-                          every ? 0 : IH, I, w[index_q_norm].slice(), R, cfg_.rms_eps, cos, sin, s.pos, s.streams, s.slot(index_key)},
-                         s.rows, s.kv_layer, s.views, s.n_views);
+            const backend::Backend::NormRopeKvAux prep{
+                s.slot(query), s.slot(raw), 2 * H * D, 2 * D, H, D, w[attn_q_norm].slice(),
+                s.slot(conv), s.slot(value_gate), HK, w[attn_k_norm].slice(),
+                every ? backend::Slice{} : s.slot(index_query), every ? size_t(0) : IH, I, every ? backend::CSlice{} : w[index_q_norm].slice(),
+                s.slot(index_key), R, cfg_.rms_eps, cos, sin, s.pos, s.streams};
+            s.b.norm_rope_kv_aux(prep, s.rows, s.kv_layer, s.views, s.n_views);
             s.b.select_kv(s.slot(index_query), s.kv_layer, s.views, s.n_views, s.slot(selected), args, w[index_k_norm].slice(), cos, sin, s.group_pos);
             const size_t stride = size_t(cfg_.indexer_budget) + compression - 1;
-            // mi50-qwen4: the attention and its output gate as one op (Backend::sparse_attention_gated), sigmoid_mul's values.
-            s.b.sparse_attention_gated(s.slot(query), s.kv_layer, s.views, s.n_views, s.slot(selected), stride, s.slot(recurrent), int(H), int(HK), int(D), 1, 1, args.whole(),
-                                       {gate, s.rows, 2 * H * D, 2 * D, s.runs});
+            s.b.gated_sparse_attention(s.slot(query), s.kv_layer, s.views, s.n_views, s.slot(selected), stride, s.slot(recurrent), int(H), int(HK), int(D),
+                                       {gate, s.rows, 2 * H * D, 2 * D, s.runs}, 1, 1, args.whole());
         }
         s.b.matmul(w[attn_output].operand(), s.slot(recurrent), s.x, H * D, E, s.rows, s.runs, s.dtype);
     }

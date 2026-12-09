@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -411,6 +412,7 @@ struct PriceTable {
     struct Cell {
         double ms = 0, last_ms = 0;
         uint64_t samples = 0, at = 0;
+        bool held = false;   // a decode cell's last measure waits for the next to price it
     };
     std::map<std::pair<size_t, size_t>, Cell> decode;              // by (band, rows)
     std::map<size_t, uint64_t> decode_passes;                      // by band, the decode passes it measured
@@ -426,8 +428,9 @@ struct PriceTable {
         if (rows_alone) {
             uint64_t& n = decode_passes[w.decode_band];
             c = &decode[{w.decode_band, w.decode_rows}];
-            aged = c->samples && !fresh(n, c->at);
-            c->at = ++n;
+            aged = c->ms > 0 && !fresh(n, c->at);
+            ++n;
+            if (!aged) c->at = n;
         } else if (w.chunks.size() == 1) {
             // A slice beside decode rows already priced takes what remains, so a prompt riding the replies' pass learns its price.
             const double d = w.decode_rows ? decode_ms(w.decode_band, w.decode_rows) : 0;
@@ -436,10 +439,15 @@ struct PriceTable {
             c = &chunks[{w.chunks[0].cls, w.chunks[0].band, step_of(w.chunks[0].rows)}];
         }
         if (!c) return false;
-        // A decode measure past spec::kOutlier times its cell's mean, a stall such as a 273 ms pass among 17 ms ones, moves the mean as kOutlier times it would; its last measure keeps it.
-        // A decode cell's first measure pays its width's one-time costs, such as kernel builds made on first use (vulkan_dispatch.hpp), so its price starts at the second; an aged cell's starts again at this measure.
-        if (aged) c->ms = ms;
-        else if (c->samples || !rows_alone) c->ms = forget(c->ms, rows_alone && c->ms > 0 ? std::min(ms, infer::spec::kOutlier * c->ms) : ms);
+        // A decode cell's first measure pays its width's one-time costs, such as kernel builds made on first use (vulkan_dispatch.hpp), so its price starts at the lesser of the next two, as an aged cell's starts again.
+        // One stalled measure would price its width out, and a width priced out is not measured again until it ages (docs/SERVER.md, The price table).
+        if (rows_alone && c->samples && (aged || !(c->ms > 0))) {
+            if (c->held) c->ms = std::min(c->last_ms, ms), c->at = decode_passes[w.decode_band];
+            c->held = !c->held;
+        } else if (c->samples || !rows_alone) {
+            // A decode measure past spec::kOutlier times its cell's mean, a stall such as a 273 ms pass among 17 ms ones, moves the mean as kOutlier times it would; its last measure keeps it.
+            c->ms = forget(c->ms, rows_alone ? std::min(ms, infer::spec::kOutlier * c->ms) : ms);
+        }
         c->last_ms = ms;
         ++c->samples;
         return true;
@@ -604,6 +612,8 @@ struct PriceTable {
 inline constexpr double kReplyTokensPerSecond = 8;
 // The longest a reply's steps may lie apart while prompt work waits, however many tokens a step brings, so a drafting reply is delivered without long pauses; a reader's property, not the hardware's.
 inline constexpr double kMaxStepGapMs = 500;
+// The replies' share of the priced time while a prompt reads beside them on one pass in flight, where that share still holds the objective (share_holds); the rest is the prompt's (docs/SERVER.md, The service rule).
+inline constexpr double kReplyShare = 0.5;
 // A pass in flight as a prompt's next slice queues behind it (next_slice): the first stage it has not recorded, and the request's own slice by its start and rows, or another pass by its formation price a stage (0 where unpriced).
 struct InFlight {
     size_t ran = 0;
@@ -665,6 +675,13 @@ inline ChunkPlan chunk_plan(double fewest_tokens_per_step, double replies_ms, si
     const bool capped = by_tokens > kMaxStepGapMs;
     if (budget > 0) return {gap, budget, true, capped};
     return {gap, gap / (double)std::max<size_t>(1, stages), false, capped};
+}
+// Whether the reply share binds: kReplyShare of the replies' own rate at `replies_ms` a pass still meets the objective, else the gap's rule decides.
+inline bool share_holds(double tokens_per_step, double replies_ms) { return replies_ms > 0 && kReplyShare * 1000.0 * tokens_per_step / replies_ms >= kReplyTokensPerSecond; }
+// The replies-only passes after a chunk of `chunk_ms` that rode a replies' pass of `replies_ms`, so the replies have kReplyShare of the cycle: (m + 1) replies_ms = share / (1 - share) chunk_ms.
+inline size_t replies_alone(double chunk_ms, double replies_ms) {
+    if (!(replies_ms > 0) || !(chunk_ms > 0)) return 0;
+    return (size_t)std::max(0L, std::lround(kReplyShare / (1 - kReplyShare) * chunk_ms / replies_ms) - 1);
 }
 // The pieces of an image's encode a replies' pass meets: as many as the chunk budget holds at the measured time of a piece, and one at least, or one before both are known.
 inline size_t encode_pieces(double budget_ms, double piece_ms) {

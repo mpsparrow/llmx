@@ -693,7 +693,7 @@ public:
             const typename Api::Error found = Api::module_function(&kernels_[k], k == kAttentionTile256Gfx906 ? tile_module_ : k == kQ4KTile8Gfx906 || k == kQ4KTTile8Gfx906 ? set_module_ : m, kKernelNames[k]);
             // BF16's tensor-core tiles and columns are in the modules of targets that have the instructions alone (GPU_FLOAT_MMA in kernels/port.h): CUDA from sm_80, never HIP.
             // The shared gated row, the one-row delta step, the staged rows, the f16 cache's prompt tiles and the Q4_K repacks are in the wave64 code objects alone (kernels/f32.gpu, llmx_attention_tile_h).
-            if (found != Api::kSuccess && ((k >= kBF16Tile && k <= kTwinBF16) || k == kAttentionTileHalves || k == kAttentionTile256Halves || k == kAttentionGatedShared256 || k == kDeltaStepRow || k == kRowsStagedF32 || k == kRowsStagedBF16 || k == kMoeStepDown1Q4K || k == kMoeStepDown1Q6K || k == kMoeStepDownQ8P16 || k == kMoeStepUpQ8N || k == kKvIndexSelect1k || k == kMapIds || k == kCopyList || k == kRowsQ4KTile8 || k == kPackQ4KTile8 || k == kTileQ4KT8 || k == kRowsQ4KT8x2 || k == kRowsQ4KT8x4 || k == kRowsQ4KT8x8 || k == kRowsQ4KT8x16 || k == kRowsQ4KT8x1 || (k >= kQ6Head1 && k <= kQ6Head4) || (k >= kMoeFused && k <= kMoeFusedPreLast) || k == kBF16WideTile || (k >= kRbUpQ4K && k <= kLv4sQ6K))) {
+            if (found != Api::kSuccess && ((k >= kBF16Tile && k <= kTwinBF16) || k == kAttentionTileHalves || k == kAttentionTile256Halves || k == kAttentionGatedShared256 || k == kDeltaStepRow || k == kRowsStagedF32 || k == kRowsStagedBF16 || k == kMoeStepDown1Q4K || k == kMoeStepDown1Q6K || k == kMoeStepDownQ8P16 || k == kMoeStepUpQ8N || k == kKvIndexSelect1k || k == kMapIds || k == kCopyList || k == kRowsQ4KTile8 || k == kPackQ4KTile8 || k == kTileQ4KT8 || k == kRowsQ4KT8x2 || k == kRowsQ4KT8x4 || k == kRowsQ4KT8x8 || k == kRowsQ4KT8x16 || k == kRowsQ4KT8x1 || (k >= kQ6Head1 && k <= kQ6Head4) || (k >= kMoeFused && k <= kMoeFusedPreLast) || k == kBF16Wide || (k >= kRbUpQ4K && k <= kLv4sQ6K))) {
                 kernels_[k] = {};
                 continue;
             }
@@ -1457,15 +1457,17 @@ public:
         const TypeKernels* kinds = projections.size() ? type_kernels(projections.begin()->weight.type) : nullptr;
         const bool group = kinds && projections.size() > 1 && projections.size() <= 3 && nin && nbatch && X.buffer;
         bool columns = group, brain = group && dtype == Dtype::bf16 && nbatch <= kBF16ColsRows && generated_rows(nbatch, runs) && !as_gpu<Api>(*X.buffer).host_ptr() && kernels_[kBF16Cols1];
-        for (auto p = projections.begin(); (columns || brain) && p != projections.end(); ++p) {
+        bool group_bf16 = group && nbatch == 1 && kinds->type == quant::GGML_TYPE_BF16 && kernels_[kMatmulGroupBF16];
+        for (auto p = projections.begin(); (columns || brain || group_bf16) && p != projections.end(); ++p) {
             const bool fits = p->weight.data.buffer && p->weight.type == projections.begin()->weight.type && !integer(p->weight, dtype) && !p->weight.scales.buffer && p->rows && p->out.buffer &&
                               !as_gpu<Api>(*p->out.buffer).host_ptr() && !overlaps(CSlice(p->out), size_mul(p->rows, nbatch), X, size_mul(nin, nbatch));
             columns = columns && fits && all_columns(*kinds, p->weight, f32(X), nin, nbatch, runs, dtype);
             brain = brain && fits && prompt_tile(*kinds, p->weight, bytes(p->weight.data), f32(X), nin, nbatch, runs, dtype) == kBF16TileBF16;
-            for (auto q = projections.begin(); (columns || brain) && q != p; ++q)
-                if (overlaps(CSlice(p->out), size_mul(p->rows, nbatch), CSlice(q->out), size_mul(q->rows, nbatch))) columns = brain = false;
+            group_bf16 = group_bf16 && fits && prompt_tile(*kinds, p->weight, bytes(p->weight.data), f32(X), nin, nbatch, runs, dtype) == kKernels;
+            for (auto q = projections.begin(); (columns || brain || group_bf16) && q != p; ++q)
+                if (overlaps(CSlice(p->out), size_mul(p->rows, nbatch), CSlice(q->out), size_mul(q->rows, nbatch))) columns = brain = group_bf16 = false;
         }
-        if (columns || brain) {
+        if (columns || brain || group_bf16) {
             Proj proj[3];
             size_t n = 0;
             span(*X.buffer, X.offset * sizeof(float), size_mul(size_mul(nin, nbatch), sizeof(float)));
@@ -1477,8 +1479,23 @@ public:
                 proj[n++] = {bytes(p.weight.data), f32(p.out), p.rows};
             }
             if (columns) exact_columns(*kinds, proj, n, f32(X), nin, nbatch, 0);
-            else brain_columns(proj, n, f32(X), true, nin, nbatch, 0);
-            record_matrix_path(columns ? MatrixPath::f32 : MatrixPath::bf16_mma);
+            else if (brain) brain_columns(proj, n, f32(X), true, nin, nbatch, 0);
+            else {
+                const size_t per = kThreads / dev_.caps.subgroup_size;
+                ColsCall call{};
+                for (size_t m = 0; m < n; ++m) {
+                    call.w[m] = proj[m].w, call.y[m] = proj[m].y, call.nout[m] = proj[m].nout;
+                    call.start[m + 1] = call.start[m] + (unsigned)((proj[m].nout + per - 1) / per);
+                }
+                for (size_t m = n; m < 3; ++m) call.start[m + 1] = call.start[n];
+                unsigned long long ni = nin;
+                const int add = 0;
+                const Args args(call, f32(X), ni, add);
+                const Proj& p1 = proj[n > 1 ? 1 : 0];
+                const Proj& p2 = proj[n > 2 ? 2 : 0];
+                launch_writing({{proj[0].y, proj[0].nout}, {p1.y, p1.nout}, {p2.y, p2.nout}}, kMatmulGroupBF16, call.start[3], 1, args);
+            }
+            record_matrix_path((columns || group_bf16) ? MatrixPath::f32 : MatrixPath::bf16_mma);
             return;
         }
         // Each integer call finds its input's kept twin itself, which may be blocks of a larger kept twin rather than the slot's start.
@@ -2954,7 +2971,7 @@ public:
     // Whether a generated row's mix here fits the entry, so a row's sum in place holds its take for one (GpuCollective::sum_in_place); a backend no mix reaches keeps one launch a sum.
     bool entry_mixes_ = false;
     bool flush_held_ = false;   // the operation just held is a whole sum, flushed by hold at once
-    int conv_sum_per_cu_ = -1, conv_mix_per_cu_ = -1;
+    int conv_sum_per_cu_ = -1, conv_mix_per_cu_ = -1, select_coop_per_cu_ = -1;
     // The rows the last one-shot sum in place here wrote, and whether a ring convolution has read such rows next, so a member's later sums hold for one (GpuCollective::sum_in_place); a backend no such convolution reaches keeps one launch a sum.
     const float* summed_out_ = nullptr;
     bool conv_sums_ = false;
@@ -3480,7 +3497,8 @@ public:
             Args args(o, f32(q), f32(rel), f32(table), f32(sink), a, nv, hh, kvh, dd, nr, ex, wn, scale, tr, gp, gs, ghs, store, t.q, t.d, t.s, t.level, t.map, t.major, pp, cp, u32(g0));
             // Only the one-head instance takes the clip (the lanes builds never clip); a group of three or four heads takes its lanes build, ring or pooled keys alike.
             if (gq == 1) args.put(cq), args.put(cr), args.put(cs), args.put(clip_in ? clip.q_limit : 0.0f), args.put(clip.rel_limit);
-            launch(gq == 1 ? kAttentionRelSink : gq == 3 ? kAttentionRelLanesG3 : kAttentionRelLanesG4, u32(std::min(slice, rows - g0)), u32(heads / gq), args, u32(most));
+            launch(gq == 1 ? kAttentionRelSink : gq == 3 ? kAttentionRelLanesG3 : kAttentionRelLanesG4, u32(std::min(slice, rows - g0)), u32(heads / gq), args, u32(most),
+                   gq == 1 ? kThreads : gpu_shape::kRelLaneThreads);
         }
         // A row chunk a workgroup beside the row's column blocks, at most kStoreChunks, so a prompt's rows store in parallel.
         constexpr size_t kStoreChunks = 64;
@@ -4151,67 +4169,68 @@ public:
         const Args args(qp, qs, nh, qw, kp, vp, nkv, kw, hf, eps, c, sn, p, kc, vc, bp, sp, bt, kh, vh);
         launch(kNormRopeKv, (unsigned)rows, (unsigned)(n_head + n_head_kv), args);
     }
-    // mi50-qwen4: the gate in the sparse merge where the call takes the merge for every row (sparse_attention's split path), else
-    // sigmoid_mul after it. LLMX_NO_GATED_MERGE keeps sigmoid_mul.
-    void sparse_attention_gated(CSlice q, size_t layer, const KVView* views, size_t n_views, CSlice ids, size_t id_stride, Slice out, int n_head, int n_head_kv,
-                                int head_dim, size_t groups, size_t block_size, size_t dense, const OutputGate& g) override {
-        merge_gate_ = gated_merge_on_ && g.gate.buffer ? &g : nullptr;
-        gate_done_ = false;
-        try {
-            sparse_attention(q, layer, views, n_views, ids, id_stride, out, n_head, n_head_kv, head_dim, groups, block_size, dense);
-        } catch (...) {
-            merge_gate_ = nullptr;
-            throw;
-        }
-        merge_gate_ = nullptr;
-        if (!gate_done_) sigmoid_mul(out, out, g.gate, g.rows, (size_t)n_head, (size_t)head_dim, g.stride, g.head_stride, g.runs);
-    }
-    const OutputGate* merge_gate_ = nullptr;
-    bool gate_done_ = false;
-    // mi50-qwen4: the QSA layer's norm-ropes and KV write as one launch (kernels/f32.gpu, llmx_qsa_prep), where every head fits a block,
-    // one rope stream and the views' rows are the call's; else Backend::qsa_prep's ops. LLMX_NO_QSA_PREP keeps the ops.
-    void qsa_prep(const QsaPrep& a, size_t rows, size_t layer, const KVView* views, size_t n_views) override {
-        const size_t H = a.n_head, D = a.head_dim, HK = a.n_head_kv, IH = a.i_heads, I = a.i_dim, R = a.rope_dim;
-        if (!rows || !n_views || !views || !kernels_[kQsaPrep] || !qsa_prep_on_ || a.streams.count != 1 || !a.pos || D > kThreads || (IH && I > kThreads) || !R || R % 2 ||
-            R > D || (IH && R > I))
-            return Backend::qsa_prep(a, rows, layer, views, n_views);
+    // Partial norm-rope on strided Q, dense K (with KV write and device-side auxiliary copy), and optional indexer Q heads in one launch (kernels/f32.gpu, llmx_norm_rope_kv_aux).
+    void norm_rope_kv_aux(const NormRopeKvAux& a, size_t rows, size_t layer, const KVView* views, size_t n_views) override {
+        const size_t D = a.head_dim, half = a.rope_dim / 2;
+        if (!rows || !n_views || !a.n_head || !a.n_head_kv || !D || D > kThreads || !a.rope_dim || a.rope_dim % 2 || a.rope_dim > D || a.streams.count != 1 ||
+            (a.n_head_iq && (!a.iq_dim || a.iq_dim > kThreads || a.rope_dim > a.iq_dim)))
+            return Backend::norm_rope_kv_aux(a, rows, layer, views, n_views);
+        if (!views) throw std::runtime_error(Api::prefix + "KV write without views");
+        if (!a.pos) throw std::runtime_error(Api::prefix + "partial rope without positions");
         const KvTargets t = kv_targets(layer, views, n_views);
-        GpuKVStorage<Api>& st = *t.s;
-        if (t.rows != rows || !st.holds(layer, HK, D)) return Backend::qsa_prep(a, rows, layer, views, n_views);
-        span(*a.query.buffer, a.query.offset * sizeof(float), size_mul(size_mul(rows, H * D), sizeof(float)));
-        span(*a.raw.buffer, a.raw.offset * sizeof(float), size_mul(size_mul(rows, 2 * H * D), sizeof(float)));
-        for (const CSlice& x : {CSlice(a.k), a.v}) span(*x.buffer, x.offset * sizeof(float), size_mul(size_mul(rows, HK * D), sizeof(float)));
-        if (IH) span(*a.iq.buffer, a.iq.offset * sizeof(float), size_mul(size_mul(rows, IH * I), sizeof(float)));
-        const size_t half = R / 2, table = size_mul(size_add(*std::max_element(a.pos, a.pos + rows), 1), half * sizeof(float));
+        GpuKVStorage<Api>& s = *t.s;
+        if (t.rows != rows || !s.holds(layer, a.n_head_kv, D)) throw std::runtime_error(Api::prefix + "norm_rope_kv_aux inputs do not match the KV storage");
+        const size_t aux_w = s.auxiliary_width(layer);
+        if (aux_w > kThreads) return Backend::norm_rope_kv_aux(a, rows, layer, views, n_views);
+        s.validate_auxiliary(layer, a.auxiliary, rows);
+        const size_t q_dst_stride = size_mul(a.n_head, D), kv_stride = size_mul(a.n_head_kv, D), iq_stride = size_mul(a.n_head_iq, a.iq_dim);
+        const size_t q_dst_floats = size_mul(rows, q_dst_stride), kv_floats = size_mul(rows, kv_stride), iq_floats = size_mul(rows, iq_stride);
+        const size_t q_src_floats = size_add(size_add(size_mul(rows - 1, a.q_src_stride), size_mul(a.n_head - 1, a.q_src_head_stride)), D);
+        const bool q_in_place = a.q.buffer == a.q_src.buffer && a.q.offset == a.q_src.offset && a.q_src_stride == q_dst_stride && a.q_src_head_stride == D;
+        if ((!q_in_place && overlaps(a.q, q_dst_floats, a.q_src, q_src_floats)) ||
+            overlaps(a.q, q_dst_floats, a.k, kv_floats) || overlaps(a.q, q_dst_floats, a.v, kv_floats) ||
+            (a.n_head_iq && (overlaps(a.q, q_dst_floats, a.iq, iq_floats) || overlaps(a.k, kv_floats, a.iq, iq_floats) || overlaps(a.v, kv_floats, a.iq, iq_floats))) ||
+            (aux_w && (overlaps(a.q, q_dst_floats, a.auxiliary, size_mul(rows, aux_w)) || overlaps(a.k, kv_floats, a.auxiliary, size_mul(rows, aux_w)) ||
+                       (a.n_head_iq && overlaps(a.iq, iq_floats, a.auxiliary, size_mul(rows, aux_w))))))
+            return Backend::norm_rope_kv_aux(a, rows, layer, views, n_views);
+        span(*a.q.buffer, a.q.offset * sizeof(float), size_mul(q_dst_floats, sizeof(float)));
+        span(*a.q_src.buffer, a.q_src.offset * sizeof(float), size_mul(q_src_floats, sizeof(float)));
+        for (const CSlice& x : {CSlice(a.k), a.v}) span(*x.buffer, x.offset * sizeof(float), size_mul(kv_floats, sizeof(float)));
+        for (const CSlice& w : {a.q_w, a.k_w})
+            if (w.buffer) span(*w.buffer, w.offset * sizeof(float), size_mul(D, sizeof(float)));
+        if (a.n_head_iq) {
+            span(*a.iq.buffer, a.iq.offset * sizeof(float), size_mul(iq_floats, sizeof(float)));
+            if (a.iq_w.buffer) span(*a.iq_w.buffer, a.iq_w.offset * sizeof(float), size_mul(a.iq_dim, sizeof(float)));
+        }
+        const size_t table = size_mul(size_add(*std::max_element(a.pos, a.pos + rows), 1), half * sizeof(float));
         span(*a.cos.buffer, a.cos.offset * sizeof(float), table);
         span(*a.sin.buffer, a.sin.offset * sizeof(float), table);
-        st.validate_auxiliary(layer, a.aux, t.rows);
-        st.write_aux(layer, views, n_views, a.aux);
-        QsaArgs q{f32(a.query), f32(a.raw), f32(a.k), f32(a.v), IH ? f32(a.iq) : nullptr, a.q_w.buffer ? f32(a.q_w) : nullptr, a.k_w.buffer ? f32(a.k_w) : nullptr,
-                  IH && a.iq_w.buffer ? f32(a.iq_w) : nullptr, f32(a.cos), f32(a.sin), (const unsigned*)pass_arg(a.pos, rows * sizeof(uint32_t)), t.kc, t.vc, t.blocks, t.slots,
-                  (int)H, (int)D, (int)HK, (int)IH, (int)I, (int)half, (int)kBlockTokens, t.k_half, t.v_half, a.eps};
-        launch(kQsaPrep, (unsigned)rows, (unsigned)(H + HK + IH), Args(q));
+        float* qp = f32(a.q);
+        const float* qs = f32(a.q_src);
+        unsigned long long qds = q_dst_stride, qss = a.q_src_stride, qsh = a.q_src_head_stride;
+        int nh = (int)a.n_head, nkv = (int)a.n_head_kv, niq = (int)a.n_head_iq, idim = (int)a.iq_dim, dm = (int)D, hf = (int)half;
+        const float* qw = a.q_w.buffer ? f32(a.q_w) : nullptr;
+        float* kp = f32(a.k);
+        const float* vp = f32(a.v);
+        const float* kw = a.k_w.buffer ? f32(a.k_w) : nullptr;
+        float* iqp = a.n_head_iq ? f32(a.iq) : nullptr;
+        const float* iqw = a.n_head_iq && a.iq_w.buffer ? f32(a.iq_w) : nullptr;
+        float eps = a.eps;
+        const float* c = f32(a.cos);
+        const float* sn = f32(a.sin);
+        const unsigned* p = (const unsigned*)pass_arg(a.pos, rows * sizeof(uint32_t));
+        void* kc = t.kc;
+        void* vc = t.vc;
+        const int* bp = t.blocks;
+        const int* sp = t.slots;
+        int bt = (int)kBlockTokens, kh = t.k_half, vh = t.v_half;
+        float* aux_dst = aux_w ? (float*)as_gpu<Api>(*s.auxiliary_buffer(layer)).data() : nullptr;
+        const float* aux_src = aux_w ? f32(a.auxiliary) : nullptr;
+        unsigned long long aux_bf = aux_w ? s.auxiliary_block_bytes(layer) / sizeof(float) : 0ull;
+        int aw = (int)aux_w;
+        const Args args(qp, qs, qds, qss, qsh, nh, qw, kp, vp, nkv, kw, iqp, niq, idim, iqw, dm, hf, eps, c, sn, p, kc, vc, bp, sp, bt, kh, vh, aux_dst, aux_src, aux_bf, aw);
+        launch(kNormRopeKvAux, (unsigned)rows, (unsigned)(a.n_head + a.n_head_kv + a.n_head_iq), args);
     }
-    struct QsaArgs {
-        float* query;
-        const float* raw;
-        float* k;
-        const float* v;
-        float* iq;
-        const float* qw;
-        const float* kw;
-        const float* iw;
-        const float* cos;
-        const float* sin;
-        const unsigned* pos;
-        void* kc;
-        void* vc;
-        const int* blocks;
-        const int* slots;
-        int H, D, HK, IH, I, half, bt, k_half, v_half;
-        float eps;
-    };
-    static_assert(sizeof(QsaArgs) == 160, "QsaArgs is llmx_qsa_prep's layout");
     void attention(CSlice Q, size_t layer, const KVView* views, size_t n_views, Slice out, int n_head, int n_head_kv, int head_dim,
                    const AttentionTerms* terms = nullptr) override {
         attend(Q, layer, views, n_views, out, n_head, n_head_kv, head_dim, true, terms);
@@ -4335,7 +4354,7 @@ public:
         if (!n_views) return false;
         GpuKVStorage<Api>& s = storage(views[0]);
         if (!s.holds(layer, (size_t)n_head_kv, (size_t)head_dim)) throw std::runtime_error(Api::prefix + "attention outside the KV view");
-        // Views of a prompt whose extent reaches the profile's attention_tile_rows, causal and of 128- or 256-wide heads, take the tile kernel, the rest the chunk kernel: by the view's extent, its row class, never by how many rows the call holds.
+        // Views whose extent reaches attention_tile_rows, causal of 128- or 256-wide heads or non-causal of 64-wide, take the tile kernel, the rest the chunk kernel, by the view's extent and never by the call's rows.
         const size_t tile_rows = dev_.profile.attention_tile_rows;
         std::vector<int32_t> table, firsts, ends, wide, starts, narrow_rows;
         std::vector<RowRun> runs;   // the views as the rows' runs, for the layout of the twin written beside the output
@@ -4348,10 +4367,11 @@ public:
             const int32_t first = (int32_t)table.size();
             table.insert(table.end(), view.blocks, view.blocks + used);
             const size_t extent = view.extent ? view.extent : view.nq;
-            const bool tiled = !terms && view.causal && !view.window && !view.first && extent >= tile_rows && (head_dim == 128 || head_dim == 256) && view.nq;
+            const bool tiled = !terms && !view.window && !view.first && extent >= tile_rows && (view.causal ? head_dim == 128 || head_dim == 256 : head_dim == 64) && view.nq;
             if (tiled) {
                 wide.insert(wide.end(), {row0, (int32_t)view.nq, (int32_t)view.length, first, tiles});
-                tiles += (int32_t)((view.nq + 31) / 32);
+                const size_t tq = gpu_shape::attention_tile_queries((unsigned)head_dim);
+                tiles += (int32_t)((view.nq + tq - 1) / tq);
             }
             // A windowed row's end is its span, the positions from its start, the later of its window's start and the view's first held position, through its own or a non-causal view's last (CpuBackend::attention).
             for (size_t b = 0; b < view.nq; ++b) {
@@ -4448,16 +4468,17 @@ public:
         return false;
     }
 
-    // The causal tile over `nviews` descriptors {row0, nq, length, table offset, first tile}, `tiles` tiles of 32 rows in all; attention and the dense rows of sparse attention share it.
+    // The prompt tile over `nviews` descriptors {row0, nq, length, table offset, first tile}, `tiles` tiles of 32 rows in all, causal or, at 64-wide heads, non-causal; attention and the dense rows of sparse attention share it.
     void attention_tiles(const float* q, float* o, const void* kc, const void* vc, const int* tp, const int* wv, int nviews, int tiles, int n_head, int n_head_kv, int head_dim, int kh,
                          int vh, float scale) {
         const Args args(q, o, kc, vc, tp, wv, nviews, n_head, n_head_kv, (int)kBlockTokens, kh, vh, scale);
-        // An f16 cache takes the tiles that stage halves where the module has them, with the f32 staging's bits (kernels/f32.gpu).
+        // An f16 cache of 128- or 256-wide heads takes the tiles that stage halves where the module has them, with the f32 staging's bits (kernels/f32.gpu).
         // Where its module loaded, the 256-wide one is the gfx906 assembly, which stages whole tiles of 8 tokens and so needs blocks of a multiple of 8; it has its twin's bits.
         static_assert(kBlockTokens % 8 == 0 && kThreads == 256, "llmx_attention_tile256_gfx906 stages 8 tokens a tile in groups of 256 threads");
         const bool hand = kernels_[kAttentionTile256Gfx906] && head_dim == 256 && kh && vh;
+        const Kernel plain = head_dim == 256 ? kAttentionTile256 : head_dim == 64 ? kAttentionTile64 : kAttentionTile;
         const Kernel halves = hand ? kAttentionTile256Gfx906 : head_dim == 256 ? kAttentionTile256Halves : kAttentionTileHalves;
-        launch(kh && vh && kernels_[halves] ? halves : head_dim == 256 ? kAttentionTile256 : kAttentionTile, (unsigned)(tiles * n_head), 1, args);
+        launch(kh && vh && head_dim != 64 && kernels_[halves] ? halves : plain, (unsigned)(tiles * n_head), 1, args);
     }
 
     // Attention with terms: every row on attention_terms (kernels/f32.gpu), three query heads a block where a KV head's group divides by three, else one.
@@ -4510,10 +4531,20 @@ public:
     // A row's slots are its group's ids, each a power of two of positions (kernels/f32.gpu, slot_token), and its splits follow the slots alone, never the call.
     void sparse_attention(CSlice Q, size_t layer, const KVView* views, size_t n_views, CSlice ids, size_t id_stride, Slice out, int n_head, int n_head_kv,
                           int head_dim, size_t groups, size_t block_size, size_t dense) override {
+        sparse_attend(Q, layer, views, n_views, ids, id_stride, out, n_head, n_head_kv, head_dim, groups, block_size, dense, nullptr);
+    }
+    void gated_sparse_attention(CSlice Q, size_t layer, const KVView* views, size_t n_views, CSlice ids, size_t id_stride, Slice out, int n_head, int n_head_kv,
+                                int head_dim, const OutputGate& g, size_t groups, size_t block_size, size_t dense) override {
+        if (sparse_attend(Q, layer, views, n_views, ids, id_stride, out, n_head, n_head_kv, head_dim, groups, block_size, dense, &g)) return;
+        output_gate(out, (size_t)n_head, (size_t)head_dim, g);
+    }
+    // Returns whether it applied `g` (in the split merge, when every row takes the sparse split path with nsplit > 1).
+    bool sparse_attend(CSlice Q, size_t layer, const KVView* views, size_t n_views, CSlice ids, size_t id_stride, Slice out, int n_head, int n_head_kv,
+                       int head_dim, size_t groups, size_t block_size, size_t dense, const OutputGate* g) {
         if (!block_size || (block_size & (block_size - 1))) throw std::runtime_error(Api::prefix + "sparse attention blocks of a size that is not a power of two");
         unsigned shift = 0;
         while ((size_t(1) << shift) < block_size) ++shift;
-        if (!n_views) return;
+        if (!n_views) return false;
         if (!views) throw std::runtime_error(Api::prefix + "sparse attention without views");
         if (!id_stride || shift > 16 || id_stride > (size_t)INT32_MAX >> shift || n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv || head_dim <= 0 ||
             head_dim > (int)kThreads || !groups || size_t(n_head_kv) % groups)
@@ -4604,6 +4635,7 @@ public:
                 float* vp = nsplit > 1 ? (float*)as_gpu<Api>(*parts_).data() : nullptr;
                 const Args args(q + at, o + at, kc, vc, tp, fp + lead, ep + lead, n_head, n_head_kv, bt, kh, vh, scale, nsplit, chunk, vp, idp + size_mul(lead, per), stride, shift, ng);
                 // Four heads of a KV head a block, each head its one-head bits (kernels/f32.gpu, sparse_vec_grouped), where the groups fill the compute units, as the Vulkan backend chooses.
+                // 256-wide heads whose split holds at most a block's slots take the phased build (upstream), a thread a slot, with the G4 build's bits.
                 // mi50-qwen4: a prompt's rows (64 or more) on the 8-head wave build (kernels/f32.gpu, llmx_sparse_attention_vec256_g8w), K and V read once a KV head.
                 // mi50-qwen4: LLMX_SPARSE_DECODE=g4 / g8w puts a call of at most kDecodeSparseRows rows (decode, a verify window) on the grouped builds,
                 // which read a KV head's rows once for its heads (every such call alike, so a row keeps one build's bits in every window).
@@ -4615,29 +4647,28 @@ public:
                 else if (head_dim == 256 && ratio == 8 && kh && vh && shift == 0 && left >= 64 && chunk <= 512 && dev_.caps.subgroup_size == 64 && kernels_[kSparseVec256G8W] && g8w_on_)
                     launch(kSparseVec256G8W, (unsigned)(left * (n_head / 8) * nsplit), 1, args);
                 else if (ratio % 4 == 0 && left * size_t(n_head) / 4 >= size_t(dev_.caps.compute_units))
-                    launch(head_dim == 256 ? kSparseVec256G4 : kSparseVecG4, (unsigned)(left * (n_head / 4) * nsplit), 1, args);
+                    launch(head_dim == 256 ? (ids_per <= kThreads ? kSparseVec256G4Phased : kSparseVec256G4) : kSparseVecG4, (unsigned)(left * (n_head / 4) * nsplit), 1, args);
                 else launch(head_dim == 256 ? kSparseVec256 : kSparseVec, (unsigned)(left * n_head * nsplit), 1, args);
                 if (nsplit > 1) {
-                    // mi50-qwen4: a gated call (sparse_attention_gated) whose every row runs the splits takes the gate in the merge.
-                    if (merge_gate_ && !lead && head_dim == 256 && kernels_[kSparseVecMerge256Gated]) {
-                        const OutputGate& g = *merge_gate_;
-                        const size_t width = size_mul((size_t)n_head, (size_t)head_dim), n = size_mul(rows, width);
-                        const size_t last = size_add(size_add(size_mul(rows - 1, g.stride), size_mul((size_t)n_head - 1, g.head_stride)), (size_t)head_dim);
-                        span(*g.gate.buffer, g.gate.offset * sizeof(float), size_mul(last, sizeof(float)));
-                        StreamTwin tw = stream_twin(out, rows, width, g.runs);
-                        unsigned long long gs = g.stride, ghs = g.head_stride;
-                        const Args margs(vp, o, n_head, nsplit, f32(g.gate), gs, ghs, tw.q, tw.d, tw.s, tw.level, tw.map, tw.major);
-                        launch_writing({{o, n}}, kSparseVecMerge256Gated, (unsigned)(left * n_head), 1, margs);
-                        keep(tw.t, o, n);
-                        gate_done_ = true;
-                    } else {
-                        const Args margs(vp, o + at, n_head, nsplit);
-                        launch(head_dim == 256 ? kSparseVecMerge256 : kSparseVecMerge, (unsigned)(left * n_head), 1, margs);
+                    bool fuse_gate = g && g->gate.buffer && wide.empty() && lead == 0 && g->rows == rows && rows > 0;
+                    const size_t glast = fuse_gate ? size_add(size_add(size_mul(rows - 1, g->stride), size_mul((size_t)n_head - 1, g->head_stride)), (size_t)head_dim) : 0;
+                    if (fuse_gate && overlaps(out, floats, g->gate, glast)) fuse_gate = false;
+                    if (fuse_gate) {
+                        span(*g->gate.buffer, g->gate.offset * sizeof(float), size_mul(glast, sizeof(float)));
+                        const float* gp = f32(g->gate);
+                        unsigned long long gs = g->stride, ghs = g->head_stride;
+                        StreamTwin tw = stream_twin(out, rows, size_mul((size_t)n_head, (size_t)head_dim), g->runs);
+                        const Args margs(vp, o, n_head, nsplit, gp, gs, ghs, tw.q, tw.d, tw.s, tw.level, tw.map, tw.major);
+                        launch_writing({{o, floats}}, head_dim == 256 ? kSparseVecMerge256Gated : kSparseVecMergeGated, (unsigned)(left * n_head), 1, margs);
+                        keep(tw.t, o, floats);
+                        return true;
                     }
+                    const Args margs(vp, o + at, n_head, nsplit);
+                    launch(head_dim == 256 ? kSparseVecMerge256 : kSparseVecMerge, (unsigned)(left * n_head), 1, margs);
                 }
             }
             if (!wide.empty()) attention_tiles(q, o, kc, vc, tp, ep + rows, (int)(wide.size() / 5), tiles, n_head, n_head_kv, head_dim, kh, vh, scale);
-            return;
+            return false;
         }
         const size_t need = attention_parts_bytes(rows, (size_t)n_head, kChunks, (size_t)head_dim);
         if (!parts_ || parts_->size() < need) parts_ = alloc(need, Memory::device);
@@ -4646,6 +4677,7 @@ public:
         launch(kSparseChunk, (unsigned)rows, (unsigned)n_head, args, kChunks);
         const Args margs(pp, o, ep, n_head, head_dim, stride);
         launch(kSparseMerge, (unsigned)rows, (unsigned)n_head, margs);
+        return false;
     }
 
     // The indexer in Vulkan's design: each view's groups pooled, then at most 16 rows at once scored and selected (docs/src/backends-gpu.md).
@@ -4682,9 +4714,13 @@ public:
         float scale = 1.0f / std::sqrt((float)index.dim);
         // The wide form's state for the call's most slices, made before the first launch and zeroed as it is made (alloc); each call's emission clears its histograms.
         size_t most_slices = 0;
+        const size_t select_state_from = std::min(dev_.profile.select_wide_from, dev_.profile.select_coop_from);
         for (size_t vi = 0; vi < n_views; ++vi) {
             const size_t count = pooled_groups(views[vi].length + views[vi].nq, views[vi], index.compression);
-            if (views[vi].nq && count >= dev_.profile.select_wide_from) most_slices = std::max(most_slices, (count + kSelectSlice - 1) / kSelectSlice);
+            if (views[vi].nq && count >= select_state_from) {
+                if (count >= dev_.profile.select_wide_from) most_slices = std::max(most_slices, (count + kSelectSlice - 1) / kSelectSlice);
+                if (count >= dev_.profile.select_coop_from) most_slices = std::max(most_slices, std::min<size_t>(kSelectCoopMaxSlices, (count + 255) / 256));
+            }
         }
         const size_t state_bytes = select_state_bytes(most_slices);
         if (most_slices && (!select_state_ || select_state_->size() < state_bytes)) select_state_ = alloc(state_bytes, Memory::device);
@@ -4701,7 +4737,9 @@ public:
             const size_t whole = index.whole();
             const size_t taken = whole + v.first > v.length ? std::min(v.nq, whole + v.first - v.length) : 0;
             if (taken) {
-                const Args args(out + c.row0[vi] * stride, u32(v.length), ostride, skip);
+                const unsigned hist = u32(v.length);
+                const unsigned* hp = (const unsigned*)pass_arg(&hist, sizeof hist);
+                const Args args(out + c.row0[vi] * stride, hp, ostride, skip);
                 launch(kKvIndexAll, u32(taken), 1, args);
             }
             // The scores of as many rows as the score buffer holds in one launch (score_rows), then their selections select_rows_ a launch.
@@ -4745,10 +4783,28 @@ public:
                     unsigned* o = out + (c.row0[vi] + row) * stride;
                     unsigned hist = u32(v.length + row);
                     // mi50-qwen4: a few rows (decode, a verify window) take both forms' ids in one launch, a 1024-thread block a row (kernels/f32.gpu, llmx_kv_index_select1k).
-                    if (rows <= 16 && kernels_[kKvIndexSelect1k] && select1k_on_) {
+                    // mi50-qwen4: upstream's cooperative selection (several blocks a row) from LLMX_COOP_FROM groups (default the profile's), else
+                    // select1k for a few rows, as each measures faster (tools/mi50/README.md).
+                    const size_t coop_from = coop_from_ ? coop_from_ : dev_.profile.select_coop_from;
+                    const bool coop_ok = count >= coop_from && kernels_[kKvIndexSelectCoop];
+                    if (sel_debug_) {
+                        std::fprintf(stderr, "select: rows %zu count %zu coop_from %zu coop_kernel %d per_cu %d\n", rows, count, coop_from, kernels_[kKvIndexSelectCoop] ? 1 : 0,
+                                     kernels_[kKvIndexSelectCoop] ? (int)resident(select_coop_per_cu_, kKvIndexSelectCoop) : -1);
+                    }
+                    if (!coop_ok && rows <= 16 && kernels_[kKvIndexSelect1k] && select1k_on_) {
                         const Args args(srow, o, hist, groups, compression, budget, ostride, skip);
                         launch(kKvIndexSelect1k, (unsigned)rows, 1, args, 1, 1024);
                         continue;
+                    }
+                    if (coop_ok) {
+                        const size_t max_s = std::min<size_t>(kSelectCoopMaxSlices, resident(select_coop_per_cu_, kKvIndexSelectCoop) / rows);
+                        const size_t cs = std::min(max_s, (count + 255) / 256);
+                        if (cs >= 2) {
+                            const unsigned slice_sz = u32((count + cs - 1) / cs);
+                            const Args args(srow, o, state, hist, groups, compression, budget, ostride, slice_sz, u32(cs), skip);
+                            launch(kKvIndexSelectCoop, u32(cs), (unsigned)rows, args);
+                            continue;
+                        }
                     }
                     if (!wide) {
                         const Args args(srow, o, hist, groups, compression, budget, ostride, skip);
@@ -5129,8 +5185,9 @@ public:
         if (m.rule.score != RouteRule::Score::softmax || m.rule.bias.buffer || m.rule.scale != 1.0f || m.glu.limit != 0.0f || m.glu.form != GluForm::silu || s.glu.form != GluForm::silu) return false;
         const size_t ne = m.router.rows;
         if (!ne || ne % 64 || ne > kStepExperts || !m.k || m.k > kStepPicks || !nin || nin % 256 || nin > kStepIn) return false;
-        // An even block count, since the shared Q8_0 down takes the half-block order at any width where the base's quarter layout holds an odd one.
-        if (!ff || ff % 64 || ff > kStepFf || m.up.rows != ff || s.gate.rows != ff || s.up.rows != ff) return false;
+        // Whole blocks; a routed Q8_0 down of an odd block count takes the base's quarter layout, which the step's half-block rows do not give, while the shared one takes it in the step (kernels/int16.gpu, q8_quarter_lane).
+        if (!ff || ff % 32 || ff > kStepFf || m.up.rows != ff || s.gate.rows != ff || s.up.rows != ff) return false;
+        if (dt == quant::GGML_TYPE_Q8_0 && ff / 32 % 2) return false;
         // The router and the row gate in a type with a route decoder (TypeKernels::step_route), each row as the one-row product gives it.
         // Several rows of a type with a half tile take it in the base (product), whose bits exact_row does not give.
         for (const uint32_t t : {m.router.weight.type, s.row_gate.weight.type}) {
@@ -5187,15 +5244,15 @@ private:
     // The F32 module's kernels, then from kRows16x1 the int16 module's, which only read twins.
     enum Kernel { kAdd, kCopy, kSiluMul, kSiluMulTwin16, kSiluMulTwin8, kRmsNorm, kRmsNorm16, kRmsNorm16Twin16, kRmsNorm16Twin8, kRmsNorm32, kRmsNorm32Twin16,
                   kRmsNorm32Twin8, kNormRope, kNormRopeKv, kGather, kGatherQ8, kMatmul, kMatmulQ8, kMatmulQ4K, kGatherQ4K, kMatmulQ5K, kGatherQ5K, kMatmulQ6K,
-                  kGatherQ6K, kMatmulQ50, kGatherQ50, kMatmulQ40, kGatherQ40, kMatmulQ41, kGatherQ41, kMatmulQ51, kGatherQ51, kMatmulBF16, kGatherBF16, kMatmulF16, kGatherF16, kMatmulIQ4NL, kGatherIQ4NL, kMatmulMXFP4, kGatherMXFP4, kMatmulNVFP4, kGatherNVFP4, kMatmulQ2K, kGatherQ2K, kMatmulQ3K, kGatherQ3K, kMatmulIQ4XS, kGatherIQ4XS, kMatmulIQ2XXS, kGatherIQ2XXS, kMatmulIQ2XS, kGatherIQ2XS, kMatmulIQ2S, kGatherIQ2S, kMatmulIQ3XXS, kGatherIQ3XXS, kMatmulIQ3S, kGatherIQ3S, kMatmulIQ1S, kGatherIQ1S, kMatmulIQ1M, kGatherIQ1M, kMatmulTQ10, kGatherTQ10, kMatmulTQ20, kGatherTQ20, kMatmulQ10, kGatherQ10, kMatmulQ20, kGatherQ20, kMatmulF8, kGatherF8, kKvWrite, kAttentionChunk, kAttentionTile, kAttentionTile256, kAttentionTileHalves, kAttentionTile256Halves, kAttentionTile256Gfx906, kQ4KTile8Gfx906, kQ4KTTile8Gfx906, kAttentionMerge, kAttentionVec,
+                  kGatherQ6K, kMatmulQ50, kGatherQ50, kMatmulQ40, kGatherQ40, kMatmulQ41, kGatherQ41, kMatmulQ51, kGatherQ51, kMatmulBF16, kGatherBF16, kMatmulF16, kGatherF16, kMatmulIQ4NL, kGatherIQ4NL, kMatmulMXFP4, kGatherMXFP4, kMatmulNVFP4, kGatherNVFP4, kMatmulQ2K, kGatherQ2K, kMatmulQ3K, kGatherQ3K, kMatmulIQ4XS, kGatherIQ4XS, kMatmulIQ2XXS, kGatherIQ2XXS, kMatmulIQ2XS, kGatherIQ2XS, kMatmulIQ2S, kGatherIQ2S, kMatmulIQ3XXS, kGatherIQ3XXS, kMatmulIQ3S, kGatherIQ3S, kMatmulIQ1S, kGatherIQ1S, kMatmulIQ1M, kGatherIQ1M, kMatmulTQ10, kGatherTQ10, kMatmulTQ20, kGatherTQ20, kMatmulQ10, kGatherQ10, kMatmulQ20, kGatherQ20, kMatmulF8, kGatherF8, kKvWrite, kAttentionChunk, kAttentionTile, kAttentionTile256, kAttentionTileHalves, kAttentionTile256Halves, kAttentionTile256Gfx906, kQ4KTile8Gfx906, kQ4KTTile8Gfx906, kAttentionTile64, kAttentionMerge, kAttentionVec,
                   kAttentionVecMerge, kTwin16, kTwin8, kSiluMulTwin16Major, kSiluMulTwin8Major, kRmsNorm16Twin16Major, kRmsNorm16Twin8Major,
-                  kRmsNorm32Twin16Major, kRmsNorm32Twin8Major, kRmsNormRow64Twin16, kRmsNormRow64Twin8, kRmsNormRow64Twin16Major, kRmsNormRow64Twin8Major, kAttentionVecMajor, kAttentionVecMergeMajor, kTwin16Major, kTwin8Major, kGroupSum, kGroupChain, kGroupShares, kGroupCopies, kGroupArm, kGroupAddCheck, kGroupPush, kGroupTake, kGroupSumNorm8, kGroupSumNorm16, kSigmoidMul, kGatedRmsNorm, kNormRopeStreams, kCausalConvSilu, kGatedDeltaRule, kGatedDeltaRuleShort, kGroupRmsNorm, kSiluScaled, kMixStreams, kInjectStreams, kSignedSqrtGate, kDilatedConvSiluAdd, kKvIndexPool, kKvIndexScores, kKvIndexScoresTile, kKvIndexSelect, kKvIndexSelectWide, kKvIndexSelect1k, kKvIndexAll, kSparseChunk, kSparseMerge, kSparseVec, kSparseVec256, kSparseVecMerge, kSparseVecMerge256,
+                  kRmsNorm32Twin16Major, kRmsNorm32Twin8Major, kRmsNormRow64Twin16, kRmsNormRow64Twin8, kRmsNormRow64Twin16Major, kRmsNormRow64Twin8Major, kAttentionVecMajor, kAttentionVecMergeMajor, kTwin16Major, kTwin8Major, kGroupSum, kGroupChain, kGroupShares, kGroupCopies, kGroupArm, kGroupAddCheck, kGroupPush, kGroupTake, kGroupSumNorm8, kGroupSumNorm16, kSigmoidMul, kGatedRmsNorm, kNormRopeStreams, kCausalConvSilu, kGatedDeltaRule, kGatedDeltaRuleShort, kGroupRmsNorm, kSiluScaled, kMixStreams, kInjectStreams, kSignedSqrtGate, kDilatedConvSiluAdd, kKvIndexPool, kKvIndexScores, kKvIndexScoresTile, kKvIndexSelect, kKvIndexSelectWide, kKvIndexSelectCoop, kKvIndexSelect1k, kKvIndexAll, kSparseChunk, kSparseMerge, kSparseVec, kSparseVec256, kSparseVecMerge, kSparseVecMerge256,
                   kAttentionVec256, kAttentionVec256Major, kAttentionVecMerge256, kAttentionVecMerge256Major, kAttentionGated256, kAttentionGatedMerge256, kAttentionGatedShared256, kArgmaxSlices, kArgmaxMerge, kArgmaxPart, kArgmaxPick,
                   kMoeRoute, kMoeCombine, kMoeCombine4, kMoeGroup, kRoutedExactF32, kRoutedExactQ8, kRoutedExactQ4K, kRoutedExactQ5K, kRoutedExactQ6K, kRoutedExactQ50, kRoutedExactQ40, kRoutedExactQ41, kRoutedExactQ51, kRoutedExactBF16, kRoutedExactF16, kRoutedExactIQ4NL, kRoutedExactMXFP4, kRoutedExactNVFP4, kRoutedExactQ2K, kRoutedExactQ3K, kRoutedExactIQ4XS, kRoutedExactIQ2XXS, kRoutedExactIQ2XS, kRoutedExactIQ2S, kRoutedExactIQ3XXS, kRoutedExactIQ3S, kRoutedExactIQ1S, kRoutedExactIQ1M, kRoutedExactTQ10, kRoutedExactTQ20, kRoutedExactQ10, kRoutedExactQ20, kRoutedExactF8,
-                  kRowsExactF32, kRowsExactQ8, kRowsExactQ4K, kRowsExactQ5K, kRowsExactQ6K, kRowsExactQ50, kRowsExactQ40, kRowsExactQ41, kRowsExactQ51, kRowsExactBF16, kRowsExactF16, kRowsExactIQ4NL, kRowsExactMXFP4, kRowsExactNVFP4, kRowsExactQ2K, kRowsExactQ3K, kRowsExactIQ4XS, kRowsExactIQ2XXS, kRowsExactIQ2XS, kRowsExactIQ2S, kRowsExactIQ3XXS, kRowsExactIQ3S, kRowsExactIQ1S, kRowsExactIQ1M, kRowsExactTQ10, kRowsExactTQ20, kRowsExactQ10, kRowsExactQ20, kRowsExactF8, kRowsStagedF32, kRowsStagedBF16, kSparseVecG4, kSparseVec256G4, kColsF32, kColsF32Many, kColsBF16, kColsBF16Many, kColsF16, kColsF16Many, kMoeStepRoute, kMoeStepRouteF32F16, kMoeStepRouteF32BF16, kMoeStepRouteF16F32, kMoeStepRouteF16F16, kMoeStepRouteF16BF16, kMoeStepRouteBF16F32, kMoeStepRouteBF16F16, kMoeStepRouteBF16BF16, kMoeStepRouteJ4, kRtxRoute, kGatedDeltaRuleShortV4, kCausalConvSiluJobs, kQsaPrep, kSparseVecMerge256Gated, kKvIndexScores16, kGdnChunkPrep, kGdnChunkScan, kGatedDeltaRuleP16, kSparseVec256G8W, kGatedDeltaRuleP16W, kKvIndexScoresP, kMapIds, kCopyList,
+                  kRowsExactF32, kRowsExactQ8, kRowsExactQ4K, kRowsExactQ5K, kRowsExactQ6K, kRowsExactQ50, kRowsExactQ40, kRowsExactQ41, kRowsExactQ51, kRowsExactBF16, kRowsExactF16, kRowsExactIQ4NL, kRowsExactMXFP4, kRowsExactNVFP4, kRowsExactQ2K, kRowsExactQ3K, kRowsExactIQ4XS, kRowsExactIQ2XXS, kRowsExactIQ2XS, kRowsExactIQ2S, kRowsExactIQ3XXS, kRowsExactIQ3S, kRowsExactIQ1S, kRowsExactIQ1M, kRowsExactTQ10, kRowsExactTQ20, kRowsExactQ10, kRowsExactQ20, kRowsExactF8, kRowsStagedF32, kRowsStagedBF16, kSparseVecG4, kSparseVec256G4, kSparseVec256G4Phased, kColsF32, kColsF32Many, kColsBF16, kColsBF16Many, kColsF16, kColsF16Many, kMoeStepRoute, kMoeStepRouteF32F16, kMoeStepRouteF32BF16, kMoeStepRouteF16F32, kMoeStepRouteF16F16, kMoeStepRouteF16BF16, kMoeStepRouteBF16F32, kMoeStepRouteBF16F16, kMoeStepRouteBF16BF16, kMoeStepRouteJ4, kRtxRoute, kGatedDeltaRuleShortV4, kCausalConvSiluJobs, kKvIndexScores16, kGdnChunkPrep, kGdnChunkScan, kGatedDeltaRuleP16, kSparseVec256G8W, kGatedDeltaRuleP16W, kKvIndexScoresP, kMapIds, kCopyList,
                   kHcCoeffsCollapse, kHcExpand, kModelFormatQdq, kTopkRows, kCompressPool, kIndexerScores, kIndexerScoresTile, kIndexerScoresInt, kRawIndexScores, kPoolWrite, kSparseScoresFew16, kSparseValuesFew16, kSparseScoresFew8, kSparseValuesFew8, kSparseScoresFew4, kSparseValuesFew4, kSparseScoresFew2, kSparseValuesFew2, kSparseScoresFew32, kSparseValuesFew16x2, kSparseScoresTile, kSparseValuesTile, kSparseScoresTile32, kSparseValuesTile32, kSparseScoresFew16Terms, kSparseValuesFew16Terms, kSparseScoresFew8Terms, kSparseValuesFew8Terms, kSparseScoresFew4Terms, kSparseValuesFew4Terms, kSparseScoresFew2Terms, kSparseValuesFew2Terms, kSparseScoresFew32Terms, kSparseValuesFew16x2Terms, kSparseScoresTileTerms, kSparseValuesTileTerms, kSparseScoresTile32Terms, kSparseValuesTile32Terms, kRouteBiased, kRouteStepF32, kRouteStepBF16,
 
-                  kNormRopeForm, kDeltaStep, kDeltaStepRow, kMixRows, kLayerNormRows, kGelu, kAddBias, kCopyRows, kSoftcap, kL2Clip, kL2ClipLanes, kQueryMix, kQueryMix4, kQueryMixRows1, kQueryMixRows2, kQueryMixRows3, kQueryMixRows4, kQueryMixRows5, kQueryMixNorm, kTanhGateMix, kTanhNorm16, kTanhNorm16Twin16, kTanhNorm16Twin8, kNormedGateMix, kNormedGateMixTwin16, kNormedGateMixTwin8, kMatmulGroupF32, kMatmulNormedF32, kConvRing, kConvRingParts, kConvRingSum, kConvRingMix4, kAttentionRelSink, kAttentionRelLanesG3, kAttentionRelLanesG4, kRelSinkStore, kAttentionRelTile, kAttentionRelTileG3, kAttentionTermsG1, kAttentionTermsG3, kAttentionTermsG3x512, kAttentionChunkWindow, kAttentionVecWindow, kAttentionVec256Window, kUnitRows, kSigmoidGateRows, kMatmulAtIds, kChainPick, kTapWeightedRows, kExpertMark, kExpertWave, kExpertPull, kExpertRound,
+                  kNormRopeForm, kDeltaStep, kDeltaStepRow, kMixRows, kLayerNormRows, kGelu, kAddBias, kCopyRows, kSoftcap, kL2Clip, kL2ClipLanes, kQueryMix, kQueryMix4, kQueryMixRows1, kQueryMixRows2, kQueryMixRows3, kQueryMixRows4, kQueryMixRows5, kQueryMixNorm, kTanhGateMix, kTanhNorm16, kTanhNorm16Twin16, kTanhNorm16Twin8, kNormedGateMix, kNormedGateMixTwin16, kNormedGateMixTwin8, kMatmulGroupF32, kMatmulNormedF32, kConvRing, kConvRingParts, kConvRingSum, kConvRingMix4, kAttentionRelSink, kAttentionRelLanesG3, kAttentionRelLanesG4, kRelSinkStore, kAttentionRelTile, kAttentionRelTileG3, kAttentionTermsG1, kAttentionTermsG3, kAttentionTermsG3x512, kAttentionChunkWindow, kAttentionVecWindow, kAttentionVec256Window, kUnitRows, kSigmoidGateRows, kMatmulAtIds, kChainPick, kTapWeightedRows, kExpertMark, kExpertWave, kExpertPull, kExpertRound, kSparseVecMergeGated, kSparseVecMerge256Gated, kNormRopeKvAux, kMatmulGroupBF16,
                   kRows16x1, kRows16x2, kRows16x2r4, kRows16x4, kRows16x4r4, kRows16x8, kRows16x8r4, kRows16x16, kTile16,
                   kRows8x1, kRows8x2, kRows8x2r4, kRows8x4, kRows8x4r4, kRows8x8, kRows8x8r4, kRows8x16, kTile8, kTileReduce,
 kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x1h2, kHalf8x1h3, kHalf8x1h4, kHalf8x1h5, kHalf8x1h6, kHalf8x1h7, kHalf8x1h8, kHalf8x1h9, kHalf8x1h2p, kHalf8x1h3p, kHalf8x1h4p, kHalf8x1h5p, kHalf8x1h6p, kHalf8x1h7p, kHalf8x1h8p, kHalf8x1h9p, kHalf8x1h2w, kHalf8x1h3w, kHalf8x1h4w, kHalf8x1h5w, kHalf8x1h6w, kHalf8x1h7w, kHalf8x1h8w, kHalf8x1h9w, kHalf8x1h2Pair, kHalf8x1h3Pair, kHalf8x1h4Pair, kHalf8x1h5Pair, kHalf8x1h6Pair, kHalf8x1h7Pair, kHalf8x1h8Pair, kHalf8x1h9Pair, kHalf8x1h2List, kHalf8x1h3List, kHalf8x1h4List, kHalf8x1h5List, kHalf8x1h6List, kHalf8x1h7List, kHalf8x1h8List, kHalf8x1h9List, kHalf8x2, kHalf8x2r4, kHalf8x4, kHalf8x4r4, kHalf8x8, kHalf8x8r4, kHalf8x16, kHalf8x16r4, kHalf8x11, kHalf8x12, kHalf8x13, kHalf8x14, kHalf8x15, kTile16Tall, kTile8Tall, kRouted16, kRouted8, kRoutedHalf8, kRoutedHalf8s1, kGrouped16x2, kGrouped16x4, kGrouped16x8, kGrouped8x2, kGrouped8x4, kGrouped8x8, kGroupedHalf8x2, kGroupedHalf8x4, kGroupedHalf8x8, kRoutedTile16, kRoutedTile8, kRoutedThin16, kRoutedMid16, kRoutedStream16, kRoutedThinMXFP416,
@@ -5214,7 +5271,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
                   kRowsQ1016x1, kRowsQ1016x2, kRowsQ1016x4, kRowsQ1016x8, kRowsQ1016x16, kRowsQ108x1, kRowsQ108x2, kRowsQ108x4, kRowsQ108x8, kRowsQ108x16, kTileQ1016, kTileQ108, kRoutedQ1016, kRoutedQ108, kGroupedQ1016x2, kGroupedQ1016x4, kGroupedQ1016x8, kGroupedQ108x2, kGroupedQ108x4, kGroupedQ108x8, kRoutedTileQ1016, kRoutedTileQ108, kRoutedNarrowQ1016, kRoutedStream16Q108, kRoutedStreamQ108, kRoutedMidQ1016, kRoutedMidQ108,
                   kRowsQ2016x1, kRowsQ2016x2, kRowsQ2016x4, kRowsQ2016x8, kRowsQ2016x16, kRowsQ208x1, kRowsQ208x2, kRowsQ208x4, kRowsQ208x8, kRowsQ208x16, kTileQ2016, kTileQ208, kRoutedQ2016, kRoutedQ208, kGroupedQ2016x2, kGroupedQ2016x4, kGroupedQ2016x8, kGroupedQ208x2, kGroupedQ208x4, kGroupedQ208x8, kRoutedTileQ2016, kRoutedTileQ208, kRoutedNarrowQ2016, kRoutedStream16Q208, kRoutedStreamQ208, kRoutedMidQ2016, kRoutedMidQ208,
                   kRowsNVFP416x1, kRowsNVFP416x2, kRowsNVFP416x4, kRowsNVFP416x8, kRowsNVFP416x16, kRowsNVFP48x1, kRowsNVFP48x2, kRowsNVFP48x4, kRowsNVFP48x8, kRowsNVFP48x16, kTileNVFP416, kTileNVFP48, kRoutedNVFP416, kRoutedNVFP48, kGroupedNVFP416x2, kGroupedNVFP416x4, kGroupedNVFP416x8, kGroupedNVFP48x2, kGroupedNVFP48x4, kGroupedNVFP48x8, kRoutedTileNVFP416, kRoutedTileNVFP48, kRoutedNarrowNVFP416, kRoutedStream16NVFP48, kRoutedStreamNVFP48, kRoutedMidNVFP416, kRoutedMidNVFP48,
-                  kQuarterQ5016x1, kQuarterQ5016x2, kQuarterQ5016x4, kQuarterQ5016x8, kQuarterQ5016x16, kQuarterRoutedQ5016, kQuarterGroupedQ5016x2, kQuarterGroupedQ5016x4, kQuarterGroupedQ5016x8, kQuarterQ4016x1, kQuarterQ4016x2, kQuarterQ4016x4, kQuarterQ4016x8, kQuarterQ4016x16, kQuarterRoutedQ4016, kQuarterGroupedQ4016x2, kQuarterGroupedQ4016x4, kQuarterGroupedQ4016x8, kQuarterQ4116x1, kQuarterQ4116x2, kQuarterQ4116x4, kQuarterQ4116x8, kQuarterQ4116x16, kQuarterRoutedQ4116, kQuarterGroupedQ4116x2, kQuarterGroupedQ4116x4, kQuarterGroupedQ4116x8, kQuarterQ5116x1, kQuarterQ5116x2, kQuarterQ5116x4, kQuarterQ5116x8, kQuarterQ5116x16, kQuarterRoutedQ5116, kQuarterGroupedQ5116x2, kQuarterGroupedQ5116x4, kQuarterGroupedQ5116x8, kHcMix, kHcMix8, kHcMixQ4K, kHcMix8Q4K, kHcMixQ4K16, kHcMix8Q4K16, kHcJoinQ4K, kHcJoinQ4K16, kHcEntry, kHcEntry8, kHcMixQ8, kHcJoinQ8, kHcMixQ8C, kMoeStepUpQ4K, kMoeStepUpQ4KW, kMoeStepUpQ5K, kMoeStepUpQ5KW, kMoeStepUpQ6K, kMoeStepUpQ6KW, kMoeStepUpQ40, kMoeStepUpQ40W, kMoeStepUpQ41, kMoeStepUpQ41W, kMoeStepUpQ50, kMoeStepUpQ50W, kMoeStepUpQ51, kMoeStepUpQ51W, kMoeStepUpQ8, kMoeStepUpQ8W, kMoeStepDownQ8, kMoeStepDownQ4K, kMoeStepDownQ5K, kMoeStepDownQ6K, kMoeStepDownQ40, kMoeStepDownQ41, kMoeStepDownQ50, kMoeStepDownQ51, kMoeStepUpQ4KC2, kMoeStepUpQ4KWC2, kMoeStepUpQ5KC2, kMoeStepUpQ5KWC2, kMoeStepUpQ6KC2, kMoeStepUpQ6KWC2, kMoeStepUpQ40C2, kMoeStepUpQ40WC2, kMoeStepUpQ41C2, kMoeStepUpQ41WC2, kMoeStepUpQ50C2, kMoeStepUpQ50WC2, kMoeStepUpQ51C2, kMoeStepUpQ51WC2, kMoeStepUpQ4KC4, kMoeStepUpQ4KWC4, kMoeStepUpQ5KC4, kMoeStepUpQ5KWC4, kMoeStepUpQ6KC4, kMoeStepUpQ6KWC4, kMoeStepUpQ40C4, kMoeStepUpQ40WC4, kMoeStepUpQ41C4, kMoeStepUpQ41WC4, kMoeStepUpQ50C4, kMoeStepUpQ50WC4, kMoeStepUpQ51C4, kMoeStepUpQ51WC4, kMoeStepDownQ4KC2, kMoeStepDownQ5KC2, kMoeStepDownQ6KC2, kMoeStepDownQ40C2, kMoeStepDownQ41C2, kMoeStepDownQ50C2, kMoeStepDownQ51C2, kMoeStepDownQ4KC4, kMoeStepDownQ5KC4, kMoeStepDownQ6KC4, kMoeStepDownQ40C4, kMoeStepDownQ41C4, kMoeStepDownQ50C4, kMoeStepDownQ51C4, kMoeStepUpQ4K16, kMoeStepUpQ4K16W, kMoeStepUpQ5K16, kMoeStepUpQ5K16W, kMoeStepUpQ6K16, kMoeStepUpQ6K16W, kMoeStepDownQ4K16, kMoeStepDownQ5K16, kMoeStepDownQ6K16, kMoeStepUpQ4K16C2, kMoeStepUpQ4K16WC2, kMoeStepUpQ5K16C2, kMoeStepUpQ5K16WC2, kMoeStepUpQ6K16C2, kMoeStepUpQ6K16WC2, kMoeStepUpQ4K16C4, kMoeStepUpQ4K16WC4, kMoeStepUpQ5K16C4, kMoeStepUpQ5K16WC4, kMoeStepUpQ6K16C4, kMoeStepUpQ6K16WC4, kMoeStepDownQ4K16C2, kMoeStepDownQ5K16C2, kMoeStepDownQ6K16C2, kMoeStepDownQ4K16C4, kMoeStepDownQ5K16C4, kMoeStepDownQ6K16C4, kF16Tile, kF8Tile, kF32Tile, kTallQ4K8, kTallQ5K8, kTallQ6K8, kSquareQ4K8, kSquareQ5K8, kSquareQ6K8, kRows16x1Walk3, kRows16x1Walk5, kRouted16Walk3, kRouted16Walk5, kRouted16Walk3Add, kRouted16Walk5Add, kRows16x1Pair, kRows16x1Walk3Pair, kRows16x1Walk5Pair, kRows16x1Conv, kRows8x1Conv, kRouted16Walk3AddConv, kRouted16Walk5AddConv, kRows16x1Walk2, kRouted16Walk2, kRouted16Walk2Add, kRows16x1Walk2Pair, kRouted16Walk2AddConv, kRouted16Walk3Glu, kRouted16Walk5Glu, kF32TileMix, kBF16Tile, kBF16TileBF16, kBF16Cols1, kBF16Cols1Half, kBF16Cols2, kBF16Cols4, kBF16Cols2Wide, kBF16Cols4Wide, kTwinBF16, kRoutedHalf8WalkAdd, kRoutedHalf8WalkAddConv, kRoutedHalf8Walk3Glu, kRows16x1Walk1, kRows16x1Single, kMoeStepDown1Q4K, kMoeStepDown1Q6K, kMoeStepDownQ8P16, kMoeStepUpQ8N, kRowsQ4KTile8, kPackQ4KTile8, kTileQ4KT8, kRowsQ4KT8x2, kRowsQ4KT8x4, kRowsQ4KT8x8, kRowsQ4KT8x16, kRowsQ4KT8x1, kHcxEntry, kHcxEntry4, kQ6Head1, kQ6Head2, kQ6Head4, kMoeFused, kMoeFusedLast = kMoeFused + 15, kMoeFusedPre, kMoeFusedPreLast = kMoeFusedPre + 7, kBF16WideTile, kRbUpQ4K, kRbUpQ5K, kRbDownQ5K, kRbDownQ6K, kRbvUpQ4K, kRbvUpQ5K, kRbvDownQ5K, kRbvDownQ6K, kPackLv4, kLv4gQ4K, kLv4gQ5K, kLv4gQ5K512, kLv4gQ6K512, kLv4tQ4K, kLv4tQ5K, kLv4tQ6K, kLv4mQ4K, kLv4mQ5K, kLv4mQ6K, kLv4nQ4K, kLv4nQ5K, kLv4nQ6K, kLv4sQ4K, kLv4sQ5K, kLv4sQ6K, kKernels };
+                  kQuarterQ5016x1, kQuarterQ5016x2, kQuarterQ5016x4, kQuarterQ5016x8, kQuarterQ5016x16, kQuarterRoutedQ5016, kQuarterGroupedQ5016x2, kQuarterGroupedQ5016x4, kQuarterGroupedQ5016x8, kQuarterQ4016x1, kQuarterQ4016x2, kQuarterQ4016x4, kQuarterQ4016x8, kQuarterQ4016x16, kQuarterRoutedQ4016, kQuarterGroupedQ4016x2, kQuarterGroupedQ4016x4, kQuarterGroupedQ4016x8, kQuarterQ4116x1, kQuarterQ4116x2, kQuarterQ4116x4, kQuarterQ4116x8, kQuarterQ4116x16, kQuarterRoutedQ4116, kQuarterGroupedQ4116x2, kQuarterGroupedQ4116x4, kQuarterGroupedQ4116x8, kQuarterQ5116x1, kQuarterQ5116x2, kQuarterQ5116x4, kQuarterQ5116x8, kQuarterQ5116x16, kQuarterRoutedQ5116, kQuarterGroupedQ5116x2, kQuarterGroupedQ5116x4, kQuarterGroupedQ5116x8, kHcMix, kHcMix8, kHcMixQ4K, kHcMix8Q4K, kHcMixQ4K16, kHcMix8Q4K16, kHcJoinQ4K, kHcJoinQ4K16, kHcEntry, kHcEntry8, kHcMixQ8, kHcJoinQ8, kHcMixQ8C, kMoeStepUpQ4K, kMoeStepUpQ4KW, kMoeStepUpQ5K, kMoeStepUpQ5KW, kMoeStepUpQ6K, kMoeStepUpQ6KW, kMoeStepUpQ40, kMoeStepUpQ40W, kMoeStepUpQ41, kMoeStepUpQ41W, kMoeStepUpQ50, kMoeStepUpQ50W, kMoeStepUpQ51, kMoeStepUpQ51W, kMoeStepUpQ8, kMoeStepUpQ8W, kMoeStepDownQ8, kMoeStepDownQ4K, kMoeStepDownQ5K, kMoeStepDownQ6K, kMoeStepDownQ40, kMoeStepDownQ41, kMoeStepDownQ50, kMoeStepDownQ51, kMoeStepUpQ4KC2, kMoeStepUpQ4KWC2, kMoeStepUpQ5KC2, kMoeStepUpQ5KWC2, kMoeStepUpQ6KC2, kMoeStepUpQ6KWC2, kMoeStepUpQ40C2, kMoeStepUpQ40WC2, kMoeStepUpQ41C2, kMoeStepUpQ41WC2, kMoeStepUpQ50C2, kMoeStepUpQ50WC2, kMoeStepUpQ51C2, kMoeStepUpQ51WC2, kMoeStepUpQ4KC4, kMoeStepUpQ4KWC4, kMoeStepUpQ5KC4, kMoeStepUpQ5KWC4, kMoeStepUpQ6KC4, kMoeStepUpQ6KWC4, kMoeStepUpQ40C4, kMoeStepUpQ40WC4, kMoeStepUpQ41C4, kMoeStepUpQ41WC4, kMoeStepUpQ50C4, kMoeStepUpQ50WC4, kMoeStepUpQ51C4, kMoeStepUpQ51WC4, kMoeStepDownQ4KC2, kMoeStepDownQ5KC2, kMoeStepDownQ6KC2, kMoeStepDownQ40C2, kMoeStepDownQ41C2, kMoeStepDownQ50C2, kMoeStepDownQ51C2, kMoeStepDownQ4KC4, kMoeStepDownQ5KC4, kMoeStepDownQ6KC4, kMoeStepDownQ40C4, kMoeStepDownQ41C4, kMoeStepDownQ50C4, kMoeStepDownQ51C4, kMoeStepUpQ4K16, kMoeStepUpQ4K16W, kMoeStepUpQ5K16, kMoeStepUpQ5K16W, kMoeStepUpQ6K16, kMoeStepUpQ6K16W, kMoeStepDownQ4K16, kMoeStepDownQ5K16, kMoeStepDownQ6K16, kMoeStepUpQ4K16C2, kMoeStepUpQ4K16WC2, kMoeStepUpQ5K16C2, kMoeStepUpQ5K16WC2, kMoeStepUpQ6K16C2, kMoeStepUpQ6K16WC2, kMoeStepUpQ4K16C4, kMoeStepUpQ4K16WC4, kMoeStepUpQ5K16C4, kMoeStepUpQ5K16WC4, kMoeStepUpQ6K16C4, kMoeStepUpQ6K16WC4, kMoeStepDownQ4K16C2, kMoeStepDownQ5K16C2, kMoeStepDownQ6K16C2, kMoeStepDownQ4K16C4, kMoeStepDownQ5K16C4, kMoeStepDownQ6K16C4, kF16Tile, kF8Tile, kF32Tile, kTallQ4K8, kTallQ5K8, kTallQ6K8, kSquareQ4K8, kSquareQ5K8, kSquareQ6K8, kRows16x1Walk3, kRows16x1Walk5, kRouted16Walk3, kRouted16Walk5, kRouted16Walk3Add, kRouted16Walk5Add, kRows16x1Pair, kRows16x1Walk3Pair, kRows16x1Walk5Pair, kRows16x1Conv, kRows8x1Conv, kRouted16Walk3AddConv, kRouted16Walk5AddConv, kRows16x1Walk2, kRouted16Walk2, kRouted16Walk2Add, kRows16x1Walk2Pair, kRouted16Walk2AddConv, kRouted16Walk3Glu, kRouted16Walk5Glu, kF32TileMix, kBF16Tile, kBF16TileBF16, kBF16Wide, kBF16Cols1, kBF16Cols1Half, kBF16Cols2, kBF16Cols4, kBF16Cols2Wide, kBF16Cols4Wide, kTwinBF16, kRoutedHalf8WalkAdd, kRoutedHalf8WalkAddConv, kRoutedHalf8Walk3Glu, kRows16x1Walk1, kRows16x1Single, kMoeStepDown1Q4K, kMoeStepDown1Q6K, kMoeStepDownQ8P16, kMoeStepUpQ8N, kRowsQ4KTile8, kPackQ4KTile8, kTileQ4KT8, kRowsQ4KT8x2, kRowsQ4KT8x4, kRowsQ4KT8x8, kRowsQ4KT8x16, kRowsQ4KT8x1, kHcxEntry, kHcxEntry4, kQ6Head1, kQ6Head2, kQ6Head4, kMoeFused, kMoeFusedLast = kMoeFused + 15, kMoeFusedPre, kMoeFusedPreLast = kMoeFusedPre + 7, kRbUpQ4K, kRbUpQ5K, kRbDownQ5K, kRbDownQ6K, kRbvUpQ4K, kRbvUpQ5K, kRbvDownQ5K, kRbvDownQ6K, kPackLv4, kLv4gQ4K, kLv4gQ5K, kLv4gQ5K512, kLv4gQ6K512, kLv4tQ4K, kLv4tQ5K, kLv4tQ6K, kLv4mQ4K, kLv4mQ5K, kLv4mQ6K, kLv4nQ4K, kLv4nQ5K, kLv4nQ6K, kLv4sQ4K, kLv4sQ5K, kLv4sQ6K, kKernels };
     static constexpr size_t kHcColumns = 8;   // llmx_hc_mix8's columns, hc_mix<8> in kernels/int16.gpu, which backend-rocm twins holds at 2 to 16 rows
     static_assert(kHcColumns == gpu_shape::kHcQ8Cols, "llmx_hc_mix_q8c holds as many columns as a launch of llmx_hc_mix8");
     // The build for n columns: one column's own, else the one of up to kHcColumns.
@@ -5233,11 +5290,11 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
                                                            "llmx_gather_q4_1", "llmx_matmul_q5_1", "llmx_gather_q5_1", "llmx_matmul_bf16", "llmx_gather_bf16",
                                                            "llmx_matmul_f16", "llmx_gather_f16",
                                                            "llmx_matmul_iq4_nl", "llmx_gather_iq4_nl", "llmx_matmul_mxfp4", "llmx_gather_mxfp4", "llmx_matmul_nvfp4", "llmx_gather_nvfp4", "llmx_matmul_q2_k", "llmx_gather_q2_k", "llmx_matmul_q3_k", "llmx_gather_q3_k", "llmx_matmul_iq4_xs", "llmx_gather_iq4_xs", "llmx_matmul_iq2_xxs", "llmx_gather_iq2_xxs", "llmx_matmul_iq2_xs", "llmx_gather_iq2_xs", "llmx_matmul_iq2_s", "llmx_gather_iq2_s", "llmx_matmul_iq3_xxs", "llmx_gather_iq3_xxs", "llmx_matmul_iq3_s", "llmx_gather_iq3_s", "llmx_matmul_iq1_s", "llmx_gather_iq1_s", "llmx_matmul_iq1_m", "llmx_gather_iq1_m", "llmx_matmul_tq1_0", "llmx_gather_tq1_0", "llmx_matmul_tq2_0", "llmx_gather_tq2_0", "llmx_matmul_q1_0", "llmx_gather_q1_0", "llmx_matmul_q2_0", "llmx_gather_q2_0", "llmx_matmul_f8_e4m3", "llmx_gather_f8_e4m3", "llmx_kv_write",
-                                                           "llmx_attention_chunk", "llmx_attention_tile", "llmx_attention_tile256", "llmx_attention_tile_h", "llmx_attention_tile256_h", "llmx_attention_tile256_gfx906", "llmx_q4_k_tile8_gfx906", "llmx_q4_kt_tile8_gfx906", "llmx_attention_merge", "llmx_attention_vec", "llmx_attention_vec_merge",
+                                                           "llmx_attention_chunk", "llmx_attention_tile", "llmx_attention_tile256", "llmx_attention_tile_h", "llmx_attention_tile256_h", "llmx_attention_tile256_gfx906", "llmx_q4_k_tile8_gfx906", "llmx_q4_kt_tile8_gfx906", "llmx_attention_tile64", "llmx_attention_merge", "llmx_attention_vec", "llmx_attention_vec_merge",
                                                            "llmx_twin16", "llmx_twin8", "llmx_silu_mul_twin16_major", "llmx_silu_mul_twin8_major",
                                                            "llmx_rms_norm_16_twin16_major", "llmx_rms_norm_16_twin8_major", "llmx_rms_norm_32_twin16_major",
                                                            "llmx_rms_norm_32_twin8_major", "llmx_rms_norm_row64_twin16", "llmx_rms_norm_row64_twin8", "llmx_rms_norm_row64_twin16_major", "llmx_rms_norm_row64_twin8_major", "llmx_attention_vec_major", "llmx_attention_vec_merge_major",
-                                                           "llmx_twin16_major", "llmx_twin8_major", "llmx_group_sum", "llmx_group_chain", "llmx_group_shares", "llmx_group_copies", "llmx_group_arm", "llmx_group_add_check", "llmx_group_push", "llmx_group_take", "llmx_group_sum_norm8", "llmx_group_sum_norm16", "llmx_sigmoid_mul", "llmx_gated_rms_norm", "llmx_norm_rope_streams", "llmx_causal_conv_silu", "llmx_gated_delta_rule", "llmx_gated_delta_rule_short", "llmx_group_rms_norm", "llmx_silu_scaled", "llmx_mix_streams", "llmx_inject_streams", "llmx_signed_sqrt_gate", "llmx_dilated_conv_silu_add", "llmx_kv_index_pool", "llmx_kv_index_scores", "llmx_kv_index_scores_tile", "llmx_kv_index_select", "llmx_kv_index_select_wide", "llmx_kv_index_select1k", "llmx_kv_index_all", "llmx_sparse_attention_chunk", "llmx_sparse_attention_merge", "llmx_sparse_attention_vec", "llmx_sparse_attention_vec256", "llmx_sparse_attention_vec_merge", "llmx_sparse_attention_vec_merge256", "llmx_attention_vec256", "llmx_attention_vec256_major", "llmx_attention_vec_merge256", "llmx_attention_vec_merge256_major", "llmx_attention_gated256", "llmx_attention_gated_merge256", "llmx_attention_gated_shared256", "llmx_argmax_slices", "llmx_argmax_merge", "llmx_argmax_part", "llmx_argmax_pick", "llmx_moe_route", "llmx_moe_combine", "llmx_moe_combine4", "llmx_moe_group", "llmx_routed_f32", "llmx_routed_q8_0", "llmx_routed_q4_k", "llmx_routed_q5_k", "llmx_routed_q6_k", "llmx_routed_q5_0", "llmx_routed_q4_0", "llmx_routed_q4_1", "llmx_routed_q5_1", "llmx_routed_bf16", "llmx_routed_f16", "llmx_routed_iq4_nl", "llmx_routed_mxfp4", "llmx_routed_nvfp4", "llmx_routed_q2_k", "llmx_routed_q3_k", "llmx_routed_iq4_xs", "llmx_routed_iq2_xxs", "llmx_routed_iq2_xs", "llmx_routed_iq2_s", "llmx_routed_iq3_xxs", "llmx_routed_iq3_s", "llmx_routed_iq1_s", "llmx_routed_iq1_m", "llmx_routed_tq1_0", "llmx_routed_tq2_0", "llmx_routed_q1_0", "llmx_routed_q2_0", "llmx_routed_f8_e4m3", "llmx_matmul_rows_f32", "llmx_matmul_rows_q8_0", "llmx_matmul_rows_q4_k", "llmx_matmul_rows_q5_k", "llmx_matmul_rows_q6_k", "llmx_matmul_rows_q5_0", "llmx_matmul_rows_q4_0", "llmx_matmul_rows_q4_1", "llmx_matmul_rows_q5_1", "llmx_matmul_rows_bf16", "llmx_matmul_rows_f16", "llmx_matmul_rows_iq4_nl", "llmx_matmul_rows_mxfp4", "llmx_matmul_rows_nvfp4", "llmx_matmul_rows_q2_k", "llmx_matmul_rows_q3_k", "llmx_matmul_rows_iq4_xs", "llmx_matmul_rows_iq2_xxs", "llmx_matmul_rows_iq2_xs", "llmx_matmul_rows_iq2_s", "llmx_matmul_rows_iq3_xxs", "llmx_matmul_rows_iq3_s", "llmx_matmul_rows_iq1_s", "llmx_matmul_rows_iq1_m", "llmx_matmul_rows_tq1_0", "llmx_matmul_rows_tq2_0", "llmx_matmul_rows_q1_0", "llmx_matmul_rows_q2_0", "llmx_matmul_rows_f8_e4m3", "llmx_matmul_rows_staged_f32", "llmx_matmul_rows_staged_bf16", "llmx_sparse_attention_vec_g4", "llmx_sparse_attention_vec256_g4", "llmx_matmul_cols_few_f32", "llmx_matmul_cols_many_f32", "llmx_matmul_cols_few_bf16", "llmx_matmul_cols_many_bf16", "llmx_matmul_cols_few_f16", "llmx_matmul_cols_many_f16", "llmx_moe_step_route", "llmx_moe_step_route_f32_f16", "llmx_moe_step_route_f32_bf16", "llmx_moe_step_route_f16_f32", "llmx_moe_step_route_f16_f16", "llmx_moe_step_route_f16_bf16", "llmx_moe_step_route_bf16_f32", "llmx_moe_step_route_bf16_f16", "llmx_moe_step_route_bf16_bf16", "llmx_moe_step_route_j4", "llmx_rtx_route", "llmx_gated_delta_rule_short_v4", "llmx_causal_conv_silu_jobs", "llmx_qsa_prep", "llmx_sparse_attention_vec_merge256_gated", "llmx_kv_index_scores16", "llmx_gdn_chunk_prep", "llmx_gdn_chunk_scan", "llmx_gated_delta_rule_p16", "llmx_sparse_attention_vec256_g8w", "llmx_gated_delta_rule_p16w", "llmx_kv_index_scores_p", "llmx_map_ids", "llmx_copy_list", "llmx_hc_coeffs_collapse", "llmx_hc_expand", "llmx_model_format_qdq", "llmx_topk_rows", "llmx_compress_pool", "llmx_indexer_scores", "llmx_indexer_scores_tile", "llmx_indexer_scores_int", "llmx_raw_index_scores", "llmx_pool_write", "llmx_sparse_scores_few16", "llmx_sparse_values_few16", "llmx_sparse_scores_few8", "llmx_sparse_values_few8", "llmx_sparse_scores_few4", "llmx_sparse_values_few4", "llmx_sparse_scores_few2", "llmx_sparse_values_few2", "llmx_sparse_scores_few32", "llmx_sparse_values_few16x2", "llmx_sparse_scores_tile", "llmx_sparse_values_tile", "llmx_sparse_scores_tile32", "llmx_sparse_values_tile32", "llmx_sparse_scores_few16_terms", "llmx_sparse_values_few16_terms", "llmx_sparse_scores_few8_terms", "llmx_sparse_values_few8_terms", "llmx_sparse_scores_few4_terms", "llmx_sparse_values_few4_terms", "llmx_sparse_scores_few2_terms", "llmx_sparse_values_few2_terms", "llmx_sparse_scores_few32_terms", "llmx_sparse_values_few16x2_terms", "llmx_sparse_scores_tile_terms", "llmx_sparse_values_tile_terms", "llmx_sparse_scores_tile32_terms", "llmx_sparse_values_tile32_terms", "llmx_route_biased", "llmx_route_step_f32", "llmx_route_step_bf16", "llmx_norm_rope_form", "llmx_delta_step", "llmx_delta_step_row", "llmx_mix_rows", "llmx_layer_norm_rows", "llmx_gelu", "llmx_add_bias", "llmx_copy_rows", "llmx_softcap", "llmx_l2_clip", "llmx_l2_clip_lanes", "llmx_query_mix", "llmx_query_mix4", "llmx_query_mix_rows1", "llmx_query_mix_rows2", "llmx_query_mix_rows3", "llmx_query_mix_rows4", "llmx_query_mix_rows5", "llmx_query_mix_norm", "llmx_tanh_gate_mix", "llmx_tanh_norm_16", "llmx_tanh_norm_16_twin16", "llmx_tanh_norm_16_twin8", "llmx_normed_gate_mix", "llmx_normed_gate_mix_twin16", "llmx_normed_gate_mix_twin8", "llmx_matmul_group_f32", "llmx_matmul_normed_f32", "llmx_conv_ring", "llmx_conv_ring_parts", "llmx_conv_ring_sum", "llmx_conv_ring_mix4", "llmx_attention_rel_sink", "llmx_attention_rel_lanes_g3", "llmx_attention_rel_lanes_g4", "llmx_rel_sink_store", "llmx_attention_rel_tile", "llmx_attention_rel_tile_g3", "llmx_attention_terms_g1", "llmx_attention_terms_g3", "llmx_attention_terms_g3_512", "llmx_attention_chunk_window", "llmx_attention_vec_window", "llmx_attention_vec256_window", "llmx_unit_rows", "llmx_sigmoid_gate_rows", "llmx_matmul_at_ids", "llmx_chain_pick", "llmx_tap_weighted_rows", "llmx_expert_mark", "llmx_expert_wave", "llmx_expert_pull", "llmx_expert_round", "llmx_q8_0_rows16_1",
+                                                           "llmx_twin16_major", "llmx_twin8_major", "llmx_group_sum", "llmx_group_chain", "llmx_group_shares", "llmx_group_copies", "llmx_group_arm", "llmx_group_add_check", "llmx_group_push", "llmx_group_take", "llmx_group_sum_norm8", "llmx_group_sum_norm16", "llmx_sigmoid_mul", "llmx_gated_rms_norm", "llmx_norm_rope_streams", "llmx_causal_conv_silu", "llmx_gated_delta_rule", "llmx_gated_delta_rule_short", "llmx_group_rms_norm", "llmx_silu_scaled", "llmx_mix_streams", "llmx_inject_streams", "llmx_signed_sqrt_gate", "llmx_dilated_conv_silu_add", "llmx_kv_index_pool", "llmx_kv_index_scores", "llmx_kv_index_scores_tile", "llmx_kv_index_select", "llmx_kv_index_select_wide", "llmx_kv_index_select_coop", "llmx_kv_index_select1k", "llmx_kv_index_all", "llmx_sparse_attention_chunk", "llmx_sparse_attention_merge", "llmx_sparse_attention_vec", "llmx_sparse_attention_vec256", "llmx_sparse_attention_vec_merge", "llmx_sparse_attention_vec_merge256", "llmx_attention_vec256", "llmx_attention_vec256_major", "llmx_attention_vec_merge256", "llmx_attention_vec_merge256_major", "llmx_attention_gated256", "llmx_attention_gated_merge256", "llmx_attention_gated_shared256", "llmx_argmax_slices", "llmx_argmax_merge", "llmx_argmax_part", "llmx_argmax_pick", "llmx_moe_route", "llmx_moe_combine", "llmx_moe_combine4", "llmx_moe_group", "llmx_routed_f32", "llmx_routed_q8_0", "llmx_routed_q4_k", "llmx_routed_q5_k", "llmx_routed_q6_k", "llmx_routed_q5_0", "llmx_routed_q4_0", "llmx_routed_q4_1", "llmx_routed_q5_1", "llmx_routed_bf16", "llmx_routed_f16", "llmx_routed_iq4_nl", "llmx_routed_mxfp4", "llmx_routed_nvfp4", "llmx_routed_q2_k", "llmx_routed_q3_k", "llmx_routed_iq4_xs", "llmx_routed_iq2_xxs", "llmx_routed_iq2_xs", "llmx_routed_iq2_s", "llmx_routed_iq3_xxs", "llmx_routed_iq3_s", "llmx_routed_iq1_s", "llmx_routed_iq1_m", "llmx_routed_tq1_0", "llmx_routed_tq2_0", "llmx_routed_q1_0", "llmx_routed_q2_0", "llmx_routed_f8_e4m3", "llmx_matmul_rows_f32", "llmx_matmul_rows_q8_0", "llmx_matmul_rows_q4_k", "llmx_matmul_rows_q5_k", "llmx_matmul_rows_q6_k", "llmx_matmul_rows_q5_0", "llmx_matmul_rows_q4_0", "llmx_matmul_rows_q4_1", "llmx_matmul_rows_q5_1", "llmx_matmul_rows_bf16", "llmx_matmul_rows_f16", "llmx_matmul_rows_iq4_nl", "llmx_matmul_rows_mxfp4", "llmx_matmul_rows_nvfp4", "llmx_matmul_rows_q2_k", "llmx_matmul_rows_q3_k", "llmx_matmul_rows_iq4_xs", "llmx_matmul_rows_iq2_xxs", "llmx_matmul_rows_iq2_xs", "llmx_matmul_rows_iq2_s", "llmx_matmul_rows_iq3_xxs", "llmx_matmul_rows_iq3_s", "llmx_matmul_rows_iq1_s", "llmx_matmul_rows_iq1_m", "llmx_matmul_rows_tq1_0", "llmx_matmul_rows_tq2_0", "llmx_matmul_rows_q1_0", "llmx_matmul_rows_q2_0", "llmx_matmul_rows_f8_e4m3", "llmx_matmul_rows_staged_f32", "llmx_matmul_rows_staged_bf16", "llmx_sparse_attention_vec_g4", "llmx_sparse_attention_vec256_g4", "llmx_sparse_attention_vec256_g4_phased", "llmx_matmul_cols_few_f32", "llmx_matmul_cols_many_f32", "llmx_matmul_cols_few_bf16", "llmx_matmul_cols_many_bf16", "llmx_matmul_cols_few_f16", "llmx_matmul_cols_many_f16", "llmx_moe_step_route", "llmx_moe_step_route_f32_f16", "llmx_moe_step_route_f32_bf16", "llmx_moe_step_route_f16_f32", "llmx_moe_step_route_f16_f16", "llmx_moe_step_route_f16_bf16", "llmx_moe_step_route_bf16_f32", "llmx_moe_step_route_bf16_f16", "llmx_moe_step_route_bf16_bf16", "llmx_moe_step_route_j4", "llmx_rtx_route", "llmx_gated_delta_rule_short_v4", "llmx_causal_conv_silu_jobs", "llmx_kv_index_scores16", "llmx_gdn_chunk_prep", "llmx_gdn_chunk_scan", "llmx_gated_delta_rule_p16", "llmx_sparse_attention_vec256_g8w", "llmx_gated_delta_rule_p16w", "llmx_kv_index_scores_p", "llmx_map_ids", "llmx_copy_list", "llmx_hc_coeffs_collapse", "llmx_hc_expand", "llmx_model_format_qdq", "llmx_topk_rows", "llmx_compress_pool", "llmx_indexer_scores", "llmx_indexer_scores_tile", "llmx_indexer_scores_int", "llmx_raw_index_scores", "llmx_pool_write", "llmx_sparse_scores_few16", "llmx_sparse_values_few16", "llmx_sparse_scores_few8", "llmx_sparse_values_few8", "llmx_sparse_scores_few4", "llmx_sparse_values_few4", "llmx_sparse_scores_few2", "llmx_sparse_values_few2", "llmx_sparse_scores_few32", "llmx_sparse_values_few16x2", "llmx_sparse_scores_tile", "llmx_sparse_values_tile", "llmx_sparse_scores_tile32", "llmx_sparse_values_tile32", "llmx_sparse_scores_few16_terms", "llmx_sparse_values_few16_terms", "llmx_sparse_scores_few8_terms", "llmx_sparse_values_few8_terms", "llmx_sparse_scores_few4_terms", "llmx_sparse_values_few4_terms", "llmx_sparse_scores_few2_terms", "llmx_sparse_values_few2_terms", "llmx_sparse_scores_few32_terms", "llmx_sparse_values_few16x2_terms", "llmx_sparse_scores_tile_terms", "llmx_sparse_values_tile_terms", "llmx_sparse_scores_tile32_terms", "llmx_sparse_values_tile32_terms", "llmx_route_biased", "llmx_route_step_f32", "llmx_route_step_bf16", "llmx_norm_rope_form", "llmx_delta_step", "llmx_delta_step_row", "llmx_mix_rows", "llmx_layer_norm_rows", "llmx_gelu", "llmx_add_bias", "llmx_copy_rows", "llmx_softcap", "llmx_l2_clip", "llmx_l2_clip_lanes", "llmx_query_mix", "llmx_query_mix4", "llmx_query_mix_rows1", "llmx_query_mix_rows2", "llmx_query_mix_rows3", "llmx_query_mix_rows4", "llmx_query_mix_rows5", "llmx_query_mix_norm", "llmx_tanh_gate_mix", "llmx_tanh_norm_16", "llmx_tanh_norm_16_twin16", "llmx_tanh_norm_16_twin8", "llmx_normed_gate_mix", "llmx_normed_gate_mix_twin16", "llmx_normed_gate_mix_twin8", "llmx_matmul_group_f32", "llmx_matmul_normed_f32", "llmx_conv_ring", "llmx_conv_ring_parts", "llmx_conv_ring_sum", "llmx_conv_ring_mix4", "llmx_attention_rel_sink", "llmx_attention_rel_lanes_g3", "llmx_attention_rel_lanes_g4", "llmx_rel_sink_store", "llmx_attention_rel_tile", "llmx_attention_rel_tile_g3", "llmx_attention_terms_g1", "llmx_attention_terms_g3", "llmx_attention_terms_g3_512", "llmx_attention_chunk_window", "llmx_attention_vec_window", "llmx_attention_vec256_window", "llmx_unit_rows", "llmx_sigmoid_gate_rows", "llmx_matmul_at_ids", "llmx_chain_pick", "llmx_tap_weighted_rows", "llmx_expert_mark", "llmx_expert_wave", "llmx_expert_pull", "llmx_expert_round", "llmx_sparse_attention_vec_merge_gated", "llmx_sparse_attention_vec_merge256_gated", "llmx_norm_rope_kv_aux", "llmx_matmul_group_bf16", "llmx_q8_0_rows16_1",
 
                                                            "llmx_q8_0_rows16_2", "llmx_q8_0_rows16_2_r4", "llmx_q8_0_rows16_4", "llmx_q8_0_rows16_4_r4",
                                                            "llmx_q8_0_rows16_8", "llmx_q8_0_rows16_8_r4", "llmx_q8_0_rows16_16", "llmx_q8_0_tile16", "llmx_q8_0_rows8_1",
@@ -5261,7 +5318,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
                                                            "llmx_q1_0_rows16_1", "llmx_q1_0_rows16_2", "llmx_q1_0_rows16_4", "llmx_q1_0_rows16_8", "llmx_q1_0_rows16_16", "llmx_q1_0_rows8_1", "llmx_q1_0_rows8_2", "llmx_q1_0_rows8_4", "llmx_q1_0_rows8_8", "llmx_q1_0_rows8_16", "llmx_q1_0_tile16", "llmx_q1_0_tile8", "llmx_q1_0_routed16", "llmx_q1_0_routed8", "llmx_q1_0_routed16_g2", "llmx_q1_0_routed16_g4", "llmx_q1_0_routed16_g8", "llmx_q1_0_routed8_g2", "llmx_q1_0_routed8_g4", "llmx_q1_0_routed8_g8", "llmx_q1_0_routed_tile16", "llmx_q1_0_routed_tile8", "llmx_q1_0_routed_narrow16", "llmx_q1_0_routed_stream16_8", "llmx_q1_0_routed_stream8", "llmx_q1_0_routed_mid16", "llmx_q1_0_routed_mid8",
                                                            "llmx_q2_0_rows16_1", "llmx_q2_0_rows16_2", "llmx_q2_0_rows16_4", "llmx_q2_0_rows16_8", "llmx_q2_0_rows16_16", "llmx_q2_0_rows8_1", "llmx_q2_0_rows8_2", "llmx_q2_0_rows8_4", "llmx_q2_0_rows8_8", "llmx_q2_0_rows8_16", "llmx_q2_0_tile16", "llmx_q2_0_tile8", "llmx_q2_0_routed16", "llmx_q2_0_routed8", "llmx_q2_0_routed16_g2", "llmx_q2_0_routed16_g4", "llmx_q2_0_routed16_g8", "llmx_q2_0_routed8_g2", "llmx_q2_0_routed8_g4", "llmx_q2_0_routed8_g8", "llmx_q2_0_routed_tile16", "llmx_q2_0_routed_tile8", "llmx_q2_0_routed_narrow16", "llmx_q2_0_routed_stream16_8", "llmx_q2_0_routed_stream8", "llmx_q2_0_routed_mid16", "llmx_q2_0_routed_mid8",
                                                            "llmx_nvfp4_rows16_1", "llmx_nvfp4_rows16_2", "llmx_nvfp4_rows16_4", "llmx_nvfp4_rows16_8", "llmx_nvfp4_rows16_16", "llmx_nvfp4_rows8_1", "llmx_nvfp4_rows8_2", "llmx_nvfp4_rows8_4", "llmx_nvfp4_rows8_8", "llmx_nvfp4_rows8_16", "llmx_nvfp4_tile16", "llmx_nvfp4_tile8", "llmx_nvfp4_routed16", "llmx_nvfp4_routed8", "llmx_nvfp4_routed16_g2", "llmx_nvfp4_routed16_g4", "llmx_nvfp4_routed16_g8", "llmx_nvfp4_routed8_g2", "llmx_nvfp4_routed8_g4", "llmx_nvfp4_routed8_g8", "llmx_nvfp4_routed_tile16", "llmx_nvfp4_routed_tile8", "llmx_nvfp4_routed_narrow16", "llmx_nvfp4_routed_stream16_8", "llmx_nvfp4_routed_stream8", "llmx_nvfp4_routed_mid16", "llmx_nvfp4_routed_mid8",
-                                                           "llmx_q5_0_quarter_rows16_1", "llmx_q5_0_quarter_rows16_2", "llmx_q5_0_quarter_rows16_4", "llmx_q5_0_quarter_rows16_8", "llmx_q5_0_quarter_rows16_16", "llmx_q5_0_quarter_routed16", "llmx_q5_0_quarter_routed16_g2", "llmx_q5_0_quarter_routed16_g4", "llmx_q5_0_quarter_routed16_g8", "llmx_q4_0_quarter_rows16_1", "llmx_q4_0_quarter_rows16_2", "llmx_q4_0_quarter_rows16_4", "llmx_q4_0_quarter_rows16_8", "llmx_q4_0_quarter_rows16_16", "llmx_q4_0_quarter_routed16", "llmx_q4_0_quarter_routed16_g2", "llmx_q4_0_quarter_routed16_g4", "llmx_q4_0_quarter_routed16_g8", "llmx_q4_1_quarter_rows16_1", "llmx_q4_1_quarter_rows16_2", "llmx_q4_1_quarter_rows16_4", "llmx_q4_1_quarter_rows16_8", "llmx_q4_1_quarter_rows16_16", "llmx_q4_1_quarter_routed16", "llmx_q4_1_quarter_routed16_g2", "llmx_q4_1_quarter_routed16_g4", "llmx_q4_1_quarter_routed16_g8", "llmx_q5_1_quarter_rows16_1", "llmx_q5_1_quarter_rows16_2", "llmx_q5_1_quarter_rows16_4", "llmx_q5_1_quarter_rows16_8", "llmx_q5_1_quarter_rows16_16", "llmx_q5_1_quarter_routed16", "llmx_q5_1_quarter_routed16_g2", "llmx_q5_1_quarter_routed16_g4", "llmx_q5_1_quarter_routed16_g8", "llmx_hc_mix", "llmx_hc_mix8", "llmx_hc_mix_q4_k", "llmx_hc_mix8_q4_k", "llmx_hc_mix_q4_k16", "llmx_hc_mix8_q4_k16", "llmx_hc_join_q4_k", "llmx_hc_join_q4_k16", "llmx_hc_entry", "llmx_hc_entry8", "llmx_hc_mix_q8", "llmx_hc_join_q8", "llmx_hc_mix_q8c", "llmx_moe_step_up_q4_k", "llmx_moe_step_up_q4_k_w", "llmx_moe_step_up_q5_k", "llmx_moe_step_up_q5_k_w", "llmx_moe_step_up_q6_k", "llmx_moe_step_up_q6_k_w", "llmx_moe_step_up_q4_0", "llmx_moe_step_up_q4_0_w", "llmx_moe_step_up_q4_1", "llmx_moe_step_up_q4_1_w", "llmx_moe_step_up_q5_0", "llmx_moe_step_up_q5_0_w", "llmx_moe_step_up_q5_1", "llmx_moe_step_up_q5_1_w", "llmx_moe_step_up_q8_0", "llmx_moe_step_up_q8_0_w", "llmx_moe_step_down_q8_0", "llmx_moe_step_down_q4_k", "llmx_moe_step_down_q5_k", "llmx_moe_step_down_q6_k", "llmx_moe_step_down_q4_0", "llmx_moe_step_down_q4_1", "llmx_moe_step_down_q5_0", "llmx_moe_step_down_q5_1", "llmx_moe_step_up_q4_k_c2", "llmx_moe_step_up_q4_k_c2_w", "llmx_moe_step_up_q5_k_c2", "llmx_moe_step_up_q5_k_c2_w", "llmx_moe_step_up_q6_k_c2", "llmx_moe_step_up_q6_k_c2_w", "llmx_moe_step_up_q4_0_c2", "llmx_moe_step_up_q4_0_c2_w", "llmx_moe_step_up_q4_1_c2", "llmx_moe_step_up_q4_1_c2_w", "llmx_moe_step_up_q5_0_c2", "llmx_moe_step_up_q5_0_c2_w", "llmx_moe_step_up_q5_1_c2", "llmx_moe_step_up_q5_1_c2_w", "llmx_moe_step_up_q4_k_c4", "llmx_moe_step_up_q4_k_c4_w", "llmx_moe_step_up_q5_k_c4", "llmx_moe_step_up_q5_k_c4_w", "llmx_moe_step_up_q6_k_c4", "llmx_moe_step_up_q6_k_c4_w", "llmx_moe_step_up_q4_0_c4", "llmx_moe_step_up_q4_0_c4_w", "llmx_moe_step_up_q4_1_c4", "llmx_moe_step_up_q4_1_c4_w", "llmx_moe_step_up_q5_0_c4", "llmx_moe_step_up_q5_0_c4_w", "llmx_moe_step_up_q5_1_c4", "llmx_moe_step_up_q5_1_c4_w", "llmx_moe_step_down_q4_k_c2", "llmx_moe_step_down_q5_k_c2", "llmx_moe_step_down_q6_k_c2", "llmx_moe_step_down_q4_0_c2", "llmx_moe_step_down_q4_1_c2", "llmx_moe_step_down_q5_0_c2", "llmx_moe_step_down_q5_1_c2", "llmx_moe_step_down_q4_k_c4", "llmx_moe_step_down_q5_k_c4", "llmx_moe_step_down_q6_k_c4", "llmx_moe_step_down_q4_0_c4", "llmx_moe_step_down_q4_1_c4", "llmx_moe_step_down_q5_0_c4", "llmx_moe_step_down_q5_1_c4", "llmx_moe_step_up_q4_k16", "llmx_moe_step_up_q4_k16_w", "llmx_moe_step_up_q5_k16", "llmx_moe_step_up_q5_k16_w", "llmx_moe_step_up_q6_k16", "llmx_moe_step_up_q6_k16_w", "llmx_moe_step_down_q4_k16", "llmx_moe_step_down_q5_k16", "llmx_moe_step_down_q6_k16", "llmx_moe_step_up_q4_k16_c2", "llmx_moe_step_up_q4_k16_c2_w", "llmx_moe_step_up_q5_k16_c2", "llmx_moe_step_up_q5_k16_c2_w", "llmx_moe_step_up_q6_k16_c2", "llmx_moe_step_up_q6_k16_c2_w", "llmx_moe_step_up_q4_k16_c4", "llmx_moe_step_up_q4_k16_c4_w", "llmx_moe_step_up_q5_k16_c4", "llmx_moe_step_up_q5_k16_c4_w", "llmx_moe_step_up_q6_k16_c4", "llmx_moe_step_up_q6_k16_c4_w", "llmx_moe_step_down_q4_k16_c2", "llmx_moe_step_down_q5_k16_c2", "llmx_moe_step_down_q6_k16_c2", "llmx_moe_step_down_q4_k16_c4", "llmx_moe_step_down_q5_k16_c4", "llmx_moe_step_down_q6_k16_c4", "llmx_f16_tile", "llmx_f8_e4m3_tile", "llmx_f32_tile", "llmx_q4_k_tile8_tall", "llmx_q5_k_tile8_tall", "llmx_q6_k_tile8_tall", "llmx_q4_k_tile8_square", "llmx_q5_k_tile8_square", "llmx_q6_k_tile8_square", "llmx_q8_0_rows16_1_walk3", "llmx_q8_0_rows16_1_walk5", "llmx_q8_0_routed16_walk3", "llmx_q8_0_routed16_walk5", "llmx_q8_0_routed16_walk3_add", "llmx_q8_0_routed16_walk5_add", "llmx_q8_0_rows16_1_pair", "llmx_q8_0_rows16_1_walk3_pair", "llmx_q8_0_rows16_1_walk5_pair", "llmx_q8_0_rows16_1_conv", "llmx_q8_0_rows8_1_conv", "llmx_q8_0_routed16_walk3_add_conv", "llmx_q8_0_routed16_walk5_add_conv", "llmx_q8_0_rows16_1_walk2", "llmx_q8_0_routed16_walk2", "llmx_q8_0_routed16_walk2_add", "llmx_q8_0_rows16_1_walk2_pair", "llmx_q8_0_routed16_walk2_add_conv", "llmx_q8_0_routed16_walk3_glu", "llmx_q8_0_routed16_walk5_glu", "llmx_f32_tile_mix", "llmx_bf16_tile", "llmx_bf16_tile_bf16", "llmx_bf16_cols1", "llmx_bf16_cols1_half", "llmx_bf16_cols2", "llmx_bf16_cols4", "llmx_bf16_cols2_wide", "llmx_bf16_cols4_wide", "llmx_twin_bf16", "llmx_q8_0_routed_half8_walk_add", "llmx_q8_0_routed_half8_walk_add_conv", "llmx_q8_0_routed_half8_walk3_glu", "llmx_q8_0_rows16_1_walk1", "llmx_q8_0_rows16_1_single", "llmx_moe_step_down1_q4_k", "llmx_moe_step_down1_q6_k", "llmx_moe_step_down_q8_0_p16", "llmx_moe_step_up_q8_0_n", "llmx_q4_k_tile8_rows", "llmx_q4_k_tile8_pack", "llmx_q4_kt_tile8", "llmx_q4_kt_rows8_2", "llmx_q4_kt_rows8_4", "llmx_q4_kt_rows8_8", "llmx_q4_kt_rows8_16", "llmx_q4_kt_rows8_1", "llmx_hcx_entry", "llmx_hcx_entry4", "llmx_q6_k_head1", "llmx_q6_k_head2", "llmx_q6_k_head4", "llmx_moe_step_fused_q4_k_q5_k_1", "llmx_moe_step_fused_q4_k_q5_k_2", "llmx_moe_step_fused_q4_k_q6_k_1", "llmx_moe_step_fused_q4_k_q6_k_2", "llmx_moe_step_fused_q4_k_q5_k_w1", "llmx_moe_step_fused_q4_k_q5_k_w2", "llmx_moe_step_fused_q4_k_q6_k_w1", "llmx_moe_step_fused_q4_k_q6_k_w2", "llmx_moe_step_fused_q5_k_q5_k_1", "llmx_moe_step_fused_q5_k_q5_k_2", "llmx_moe_step_fused_q5_k_q6_k_1", "llmx_moe_step_fused_q5_k_q6_k_2", "llmx_moe_step_fused_q5_k_q5_k_w1", "llmx_moe_step_fused_q5_k_q5_k_w2", "llmx_moe_step_fused_q5_k_q6_k_w1", "llmx_moe_step_fused_q5_k_q6_k_w2", "llmx_moe_step_fused_q4_k_q5_k_p", "llmx_moe_step_fused_q4_k_q6_k_p", "llmx_moe_step_fused_q4_k_q5_k_wp", "llmx_moe_step_fused_q4_k_q6_k_wp", "llmx_moe_step_fused_q5_k_q5_k_p", "llmx_moe_step_fused_q5_k_q6_k_p", "llmx_moe_step_fused_q5_k_q5_k_wp", "llmx_moe_step_fused_q5_k_q6_k_wp", "llmx_bf16_wide_tile", "llmx_rb_up_q4_k", "llmx_rb_up_q5_k", "llmx_rb_down_q5_k", "llmx_rb_down_q6_k", "llmx_rbv_up_q4_k", "llmx_rbv_up_q5_k", "llmx_rbv_down_q5_k", "llmx_rbv_down_q6_k", "llmx_pack_lv4", "llmx_lv4g_q4_k", "llmx_lv4g_q5_k", "llmx_lv4g_q5_k_512", "llmx_lv4g_q6_k_512", "llmx_lv4t_q4_k", "llmx_lv4t_q5_k", "llmx_lv4t_q6_k", "llmx_lv4m_q4_k", "llmx_lv4m_q5_k", "llmx_lv4m_q6_k", "llmx_lv4n_q4_k", "llmx_lv4n_q5_k", "llmx_lv4n_q6_k", "llmx_lv4s_q4_k", "llmx_lv4s_q5_k", "llmx_lv4s_q6_k"};
+                                                           "llmx_q5_0_quarter_rows16_1", "llmx_q5_0_quarter_rows16_2", "llmx_q5_0_quarter_rows16_4", "llmx_q5_0_quarter_rows16_8", "llmx_q5_0_quarter_rows16_16", "llmx_q5_0_quarter_routed16", "llmx_q5_0_quarter_routed16_g2", "llmx_q5_0_quarter_routed16_g4", "llmx_q5_0_quarter_routed16_g8", "llmx_q4_0_quarter_rows16_1", "llmx_q4_0_quarter_rows16_2", "llmx_q4_0_quarter_rows16_4", "llmx_q4_0_quarter_rows16_8", "llmx_q4_0_quarter_rows16_16", "llmx_q4_0_quarter_routed16", "llmx_q4_0_quarter_routed16_g2", "llmx_q4_0_quarter_routed16_g4", "llmx_q4_0_quarter_routed16_g8", "llmx_q4_1_quarter_rows16_1", "llmx_q4_1_quarter_rows16_2", "llmx_q4_1_quarter_rows16_4", "llmx_q4_1_quarter_rows16_8", "llmx_q4_1_quarter_rows16_16", "llmx_q4_1_quarter_routed16", "llmx_q4_1_quarter_routed16_g2", "llmx_q4_1_quarter_routed16_g4", "llmx_q4_1_quarter_routed16_g8", "llmx_q5_1_quarter_rows16_1", "llmx_q5_1_quarter_rows16_2", "llmx_q5_1_quarter_rows16_4", "llmx_q5_1_quarter_rows16_8", "llmx_q5_1_quarter_rows16_16", "llmx_q5_1_quarter_routed16", "llmx_q5_1_quarter_routed16_g2", "llmx_q5_1_quarter_routed16_g4", "llmx_q5_1_quarter_routed16_g8", "llmx_hc_mix", "llmx_hc_mix8", "llmx_hc_mix_q4_k", "llmx_hc_mix8_q4_k", "llmx_hc_mix_q4_k16", "llmx_hc_mix8_q4_k16", "llmx_hc_join_q4_k", "llmx_hc_join_q4_k16", "llmx_hc_entry", "llmx_hc_entry8", "llmx_hc_mix_q8", "llmx_hc_join_q8", "llmx_hc_mix_q8c", "llmx_moe_step_up_q4_k", "llmx_moe_step_up_q4_k_w", "llmx_moe_step_up_q5_k", "llmx_moe_step_up_q5_k_w", "llmx_moe_step_up_q6_k", "llmx_moe_step_up_q6_k_w", "llmx_moe_step_up_q4_0", "llmx_moe_step_up_q4_0_w", "llmx_moe_step_up_q4_1", "llmx_moe_step_up_q4_1_w", "llmx_moe_step_up_q5_0", "llmx_moe_step_up_q5_0_w", "llmx_moe_step_up_q5_1", "llmx_moe_step_up_q5_1_w", "llmx_moe_step_up_q8_0", "llmx_moe_step_up_q8_0_w", "llmx_moe_step_down_q8_0", "llmx_moe_step_down_q4_k", "llmx_moe_step_down_q5_k", "llmx_moe_step_down_q6_k", "llmx_moe_step_down_q4_0", "llmx_moe_step_down_q4_1", "llmx_moe_step_down_q5_0", "llmx_moe_step_down_q5_1", "llmx_moe_step_up_q4_k_c2", "llmx_moe_step_up_q4_k_c2_w", "llmx_moe_step_up_q5_k_c2", "llmx_moe_step_up_q5_k_c2_w", "llmx_moe_step_up_q6_k_c2", "llmx_moe_step_up_q6_k_c2_w", "llmx_moe_step_up_q4_0_c2", "llmx_moe_step_up_q4_0_c2_w", "llmx_moe_step_up_q4_1_c2", "llmx_moe_step_up_q4_1_c2_w", "llmx_moe_step_up_q5_0_c2", "llmx_moe_step_up_q5_0_c2_w", "llmx_moe_step_up_q5_1_c2", "llmx_moe_step_up_q5_1_c2_w", "llmx_moe_step_up_q4_k_c4", "llmx_moe_step_up_q4_k_c4_w", "llmx_moe_step_up_q5_k_c4", "llmx_moe_step_up_q5_k_c4_w", "llmx_moe_step_up_q6_k_c4", "llmx_moe_step_up_q6_k_c4_w", "llmx_moe_step_up_q4_0_c4", "llmx_moe_step_up_q4_0_c4_w", "llmx_moe_step_up_q4_1_c4", "llmx_moe_step_up_q4_1_c4_w", "llmx_moe_step_up_q5_0_c4", "llmx_moe_step_up_q5_0_c4_w", "llmx_moe_step_up_q5_1_c4", "llmx_moe_step_up_q5_1_c4_w", "llmx_moe_step_down_q4_k_c2", "llmx_moe_step_down_q5_k_c2", "llmx_moe_step_down_q6_k_c2", "llmx_moe_step_down_q4_0_c2", "llmx_moe_step_down_q4_1_c2", "llmx_moe_step_down_q5_0_c2", "llmx_moe_step_down_q5_1_c2", "llmx_moe_step_down_q4_k_c4", "llmx_moe_step_down_q5_k_c4", "llmx_moe_step_down_q6_k_c4", "llmx_moe_step_down_q4_0_c4", "llmx_moe_step_down_q4_1_c4", "llmx_moe_step_down_q5_0_c4", "llmx_moe_step_down_q5_1_c4", "llmx_moe_step_up_q4_k16", "llmx_moe_step_up_q4_k16_w", "llmx_moe_step_up_q5_k16", "llmx_moe_step_up_q5_k16_w", "llmx_moe_step_up_q6_k16", "llmx_moe_step_up_q6_k16_w", "llmx_moe_step_down_q4_k16", "llmx_moe_step_down_q5_k16", "llmx_moe_step_down_q6_k16", "llmx_moe_step_up_q4_k16_c2", "llmx_moe_step_up_q4_k16_c2_w", "llmx_moe_step_up_q5_k16_c2", "llmx_moe_step_up_q5_k16_c2_w", "llmx_moe_step_up_q6_k16_c2", "llmx_moe_step_up_q6_k16_c2_w", "llmx_moe_step_up_q4_k16_c4", "llmx_moe_step_up_q4_k16_c4_w", "llmx_moe_step_up_q5_k16_c4", "llmx_moe_step_up_q5_k16_c4_w", "llmx_moe_step_up_q6_k16_c4", "llmx_moe_step_up_q6_k16_c4_w", "llmx_moe_step_down_q4_k16_c2", "llmx_moe_step_down_q5_k16_c2", "llmx_moe_step_down_q6_k16_c2", "llmx_moe_step_down_q4_k16_c4", "llmx_moe_step_down_q5_k16_c4", "llmx_moe_step_down_q6_k16_c4", "llmx_f16_tile", "llmx_f8_e4m3_tile", "llmx_f32_tile", "llmx_q4_k_tile8_tall", "llmx_q5_k_tile8_tall", "llmx_q6_k_tile8_tall", "llmx_q4_k_tile8_square", "llmx_q5_k_tile8_square", "llmx_q6_k_tile8_square", "llmx_q8_0_rows16_1_walk3", "llmx_q8_0_rows16_1_walk5", "llmx_q8_0_routed16_walk3", "llmx_q8_0_routed16_walk5", "llmx_q8_0_routed16_walk3_add", "llmx_q8_0_routed16_walk5_add", "llmx_q8_0_rows16_1_pair", "llmx_q8_0_rows16_1_walk3_pair", "llmx_q8_0_rows16_1_walk5_pair", "llmx_q8_0_rows16_1_conv", "llmx_q8_0_rows8_1_conv", "llmx_q8_0_routed16_walk3_add_conv", "llmx_q8_0_routed16_walk5_add_conv", "llmx_q8_0_rows16_1_walk2", "llmx_q8_0_routed16_walk2", "llmx_q8_0_routed16_walk2_add", "llmx_q8_0_rows16_1_walk2_pair", "llmx_q8_0_routed16_walk2_add_conv", "llmx_q8_0_routed16_walk3_glu", "llmx_q8_0_routed16_walk5_glu", "llmx_f32_tile_mix", "llmx_bf16_tile", "llmx_bf16_tile_bf16", "llmx_bf16_tile_wide", "llmx_bf16_cols1", "llmx_bf16_cols1_half", "llmx_bf16_cols2", "llmx_bf16_cols4", "llmx_bf16_cols2_wide", "llmx_bf16_cols4_wide", "llmx_twin_bf16", "llmx_q8_0_routed_half8_walk_add", "llmx_q8_0_routed_half8_walk_add_conv", "llmx_q8_0_routed_half8_walk3_glu", "llmx_q8_0_rows16_1_walk1", "llmx_q8_0_rows16_1_single", "llmx_moe_step_down1_q4_k", "llmx_moe_step_down1_q6_k", "llmx_moe_step_down_q8_0_p16", "llmx_moe_step_up_q8_0_n", "llmx_q4_k_tile8_rows", "llmx_q4_k_tile8_pack", "llmx_q4_kt_tile8", "llmx_q4_kt_rows8_2", "llmx_q4_kt_rows8_4", "llmx_q4_kt_rows8_8", "llmx_q4_kt_rows8_16", "llmx_q4_kt_rows8_1", "llmx_hcx_entry", "llmx_hcx_entry4", "llmx_q6_k_head1", "llmx_q6_k_head2", "llmx_q6_k_head4", "llmx_moe_step_fused_q4_k_q5_k_1", "llmx_moe_step_fused_q4_k_q5_k_2", "llmx_moe_step_fused_q4_k_q6_k_1", "llmx_moe_step_fused_q4_k_q6_k_2", "llmx_moe_step_fused_q4_k_q5_k_w1", "llmx_moe_step_fused_q4_k_q5_k_w2", "llmx_moe_step_fused_q4_k_q6_k_w1", "llmx_moe_step_fused_q4_k_q6_k_w2", "llmx_moe_step_fused_q5_k_q5_k_1", "llmx_moe_step_fused_q5_k_q5_k_2", "llmx_moe_step_fused_q5_k_q6_k_1", "llmx_moe_step_fused_q5_k_q6_k_2", "llmx_moe_step_fused_q5_k_q5_k_w1", "llmx_moe_step_fused_q5_k_q5_k_w2", "llmx_moe_step_fused_q5_k_q6_k_w1", "llmx_moe_step_fused_q5_k_q6_k_w2", "llmx_moe_step_fused_q4_k_q5_k_p", "llmx_moe_step_fused_q4_k_q6_k_p", "llmx_moe_step_fused_q4_k_q5_k_wp", "llmx_moe_step_fused_q4_k_q6_k_wp", "llmx_moe_step_fused_q5_k_q5_k_p", "llmx_moe_step_fused_q5_k_q6_k_p", "llmx_moe_step_fused_q5_k_q5_k_wp", "llmx_moe_step_fused_q5_k_q6_k_wp", "llmx_rb_up_q4_k", "llmx_rb_up_q5_k", "llmx_rb_down_q5_k", "llmx_rb_down_q6_k", "llmx_rbv_up_q4_k", "llmx_rbv_up_q5_k", "llmx_rbv_down_q5_k", "llmx_rbv_down_q6_k", "llmx_pack_lv4", "llmx_lv4g_q4_k", "llmx_lv4g_q5_k", "llmx_lv4g_q5_k_512", "llmx_lv4g_q6_k_512", "llmx_lv4t_q4_k", "llmx_lv4t_q5_k", "llmx_lv4t_q6_k", "llmx_lv4m_q4_k", "llmx_lv4m_q5_k", "llmx_lv4m_q6_k", "llmx_lv4n_q4_k", "llmx_lv4n_q5_k", "llmx_lv4n_q6_k", "llmx_lv4s_q4_k", "llmx_lv4s_q5_k", "llmx_lv4s_q6_k"};
     // A type's twin kernels by form and columns, with its routed builds' break-evens and tile extents (docs/src/backends-gpu.md, weight types).
     // kKernels marks a build the type lacks.
     struct TwinKernels {
@@ -5434,7 +5491,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         {quant::GGML_TYPE_F32, "F32", kMatmul, kRowsExactF32, kGather, kRoutedExactF32, nullptr, kColsF32, kKernels, Scaled::no, 1, kF32Tile, kKernels, 0, kRowsStagedF32},          {quant::GGML_TYPE_Q8_0, "Q8_0", kMatmulQ8, kRowsExactQ8, kGatherQ8, kRoutedExactQ8, &kQ8Twins, kKernels},
         {quant::GGML_TYPE_Q4_K, "Q4_K", kMatmulQ4K, kRowsExactQ4K, kGatherQ4K, kRoutedExactQ4K, &kQ4KTwins, kKernels}, {quant::GGML_TYPE_Q5_K, "Q5_K", kMatmulQ5K, kRowsExactQ5K, kGatherQ5K, kRoutedExactQ5K, &kQ5KTwins, kKernels},
         {quant::GGML_TYPE_Q6_K, "Q6_K", kMatmulQ6K, kRowsExactQ6K, kGatherQ6K, kRoutedExactQ6K, &kQ6KTwins, kKernels}, {quant::GGML_TYPE_Q5_0, "Q5_0", kMatmulQ50, kRowsExactQ50, kGatherQ50, kRoutedExactQ50, &kQ50Twins, kKernels},
-        {quant::GGML_TYPE_Q5_1, "Q5_1", kMatmulQ51, kRowsExactQ51, kGatherQ51, kRoutedExactQ51, &kQ51Twins, kKernels},    {quant::GGML_TYPE_BF16, "BF16", kMatmulBF16, kRowsExactBF16, kGatherBF16, kRoutedExactBF16, nullptr, kColsBF16, kBF16Tile, Scaled::no, 1, kBF16WideTile, kBF16TileBF16, 2, kRowsStagedBF16},
+        {quant::GGML_TYPE_Q5_1, "Q5_1", kMatmulQ51, kRowsExactQ51, kGatherQ51, kRoutedExactQ51, &kQ51Twins, kKernels},    {quant::GGML_TYPE_BF16, "BF16", kMatmulBF16, kRowsExactBF16, kGatherBF16, kRoutedExactBF16, nullptr, kColsBF16, kBF16Tile, Scaled::no, 1, kBF16Wide, kBF16TileBF16, 2, kRowsStagedBF16},
         {quant::GGML_TYPE_F16, "F16", kMatmulF16, kRowsExactF16, kGatherF16, kRoutedExactF16, nullptr, kColsF16, kF16Tile, Scaled::no, 1, kKernels, kKernels, 1},
         {quant::GGML_TYPE_Q4_0, "Q4_0", kMatmulQ40, kRowsExactQ40, kGatherQ40, kRoutedExactQ40, &kQ40Twins, kKernels},     {quant::GGML_TYPE_Q4_1, "Q4_1", kMatmulQ41, kRowsExactQ41, kGatherQ41, kRoutedExactQ41, &kQ41Twins, kKernels},
         {quant::GGML_TYPE_IQ4_NL, "IQ4_NL", kMatmulIQ4NL, kRowsExactIQ4NL, kGatherIQ4NL, kRoutedExactIQ4NL, &kIQ4NLTwins, kKernels},
@@ -5675,7 +5732,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         const Args args(aux, w, cs, sn, blocks, gpos, of, first, base, dim, half, compression, bt, block_floats, rows_floats, eps, streams, skip);
         launch(kKvIndexPool, u32(count - done), 1, args);
     }
-    static constexpr size_t kSelectRows = 64, kSelectSlice = 1024, kSelectRowWords = 5122;   // a selection's rows at most and the wide form's slice and state a row (kernels/f32.gpu)
+    static constexpr size_t kSelectRows = 64, kSelectSlice = 1024, kSelectRowWords = 5124, kSelectBarWords = 16, kSelectCoopMaxSlices = 32;   // a selection's rows at most (mi50-qwen4: 64) and the wide/coop state layout (kernels/f32.gpu)
 
     // Each scratch buffer's bytes for a call, the one formula its grow site and scratch_bytes share (docs/src/backends-gpu.md, Scratch).
     static size_t attention_parts_bytes(size_t rows, size_t heads, size_t parts, size_t dim) {
@@ -5734,7 +5791,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         const size_t row_bytes = size_mul(longest / std::max<size_t>(1, compression), sizeof(float));
         return std::min(size_mul(rows, row_bytes), std::max(size_mul(kSelectRows, row_bytes), kScoreBytes));
     }
-    static size_t select_state_bytes(size_t slices) { return size_mul(size_add(kSelectRows * kSelectRowWords, size_mul(size_mul(kSelectRows, slices), 2)), sizeof(uint32_t)); }
+    static size_t select_state_bytes(size_t slices) { return size_mul(size_add(kSelectRows * (kSelectRowWords + kSelectBarWords), size_mul(size_mul(kSelectRows, slices), 2)), sizeof(uint32_t)); }
     size_t argmax_parts_bytes(size_t rows, size_t n) const {
         const size_t slice = std::max<size_t>(1, std::min(dev_.profile.argmax_slice, n));
         return size_mul(size_mul(rows, (n + slice - 1) / slice), 2 * sizeof(float));
@@ -5805,7 +5862,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         if (w.index_compression) {
             const size_t scored = w.context / w.index_compression;
             z[9] = select_score_bytes(R, w.context, w.index_compression);
-            if (scored >= dev_.profile.select_wide_from) z[11] = select_state_bytes((scored + kSelectSlice - 1) / kSelectSlice);
+            if (scored >= std::min(dev_.profile.select_wide_from, dev_.profile.select_coop_from)) z[11] = select_state_bytes(std::max<size_t>((scored + kSelectSlice - 1) / kSelectSlice, kSelectCoopMaxSlices));
         }
         if (w.logit_rows && w.vocab > std::max<size_t>(1, dev_.profile.argmax_slice)) z[10] = argmax_parts_bytes(w.logit_rows, w.vocab);
         if (w.streams) z[12] = hc_layout(R, w.streams, w.mix_width).need;
@@ -6046,7 +6103,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         record_matrix_path(MatrixPath::f32);
     }
     // The tile a call's prompt rows take outside the F32 class, on whole steps of 32 values (half_product), however few share the call, or kKernels where they take none, as generated rows do.
-    // That is the BF16 tile at bf16, the half tile at f16 and int8, else the type's wide tile on F32 inputs whose weight asks for it (WeightView::wide).
+    // That is the BF16 tile at bf16, the half tile at f16 and int8, else the type's wide tile on F32 inputs whose weight asks for it (WeightView::wide) or standing in for a 16-bit tile the module lacks (BF16 on HIP and CUDA below sm_80).
     Kernel prompt_tile(const TypeKernels& kinds, const WeightView& weight, const uint8_t* w, const float* x, size_t nin, size_t nbatch, RowRuns runs, Dtype dtype) const {
         // At bf16 one row takes the decode columns' kernel too, so a row's bits never depend on how many rows its call has; a prompt's one-row tail takes its run's tile.
         const bool one = nbatch == 1 && dtype == Dtype::bf16 && kinds.brain == kBF16TileBF16 && kernels_[kBF16Cols1];
@@ -6056,7 +6113,12 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         // mi50-qwen4: F32 and BF16 weights' prompt calls (64 rows or more) on the F32 wide tile, where gfx906 has no BF16 tile and the exact staged rows run
         // at ~1 TFLOP/s (the indexer's q and k, the router); a prompt's bits change, a generated row keeps the exact product.
         const bool wide_prompt = wide_prompt_on_ && nbatch >= 64 && !generated_rows(nbatch, runs) && (kinds.type == quant::GGML_TYPE_F32 || kinds.type == quant::GGML_TYPE_BF16);
-        return (weight.wide || wide_prompt) && kinds.wide != kKernels && kernels_[kinds.wide] ? kinds.wide : kKernels;
+        if (wide_prompt && kinds.wide != kKernels && kernels_[kinds.wide]) return kinds.wide;
+        // A stand-in takes the prompts whose extent reaches the profile's stand_in_rows_from, below which the exact product is faster (half_product); a call without runs counts as one prompt.
+        size_t reach = runs.n ? 0 : nbatch;
+        for (size_t r = 0; r < runs.n; ++r) reach = std::max(reach, runs.runs[r].extent);
+        if (tile != kKernels ? (!relaxed_ || reach < dev_.profile.stand_in_rows_from) : !weight.wide) return kKernels;
+        return kinds.wide != kKernels && kernels_[kinds.wide] ? kinds.wide : kKernels;
     }
     // A blocked exact product's launch: the type's staged build where it is loaded, the width is kStagedWidth, the rows are 16-byte aligned, every byte offset fits 31 bits and F32 sits in kWins, else exact_rows; both give the same bits.
     void rows_launch(const TypeKernels& kinds, const WeightView& weight, const uint8_t* w, const float* x, float* y, unsigned long long nin, unsigned long long nout, unsigned long long nrows, int add) {
@@ -6085,13 +6147,16 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         const RowRuns all = runs.n ? runs : RowRuns{whole, 1};
         unsigned long long ni = nin, no = nout;
         bool tiled = false, exact = false, wide = false;
+        // A stand-in leaves a prompt of extent below stand_in_rows_from on the exact product, so a prompt's path follows its own extent, not the call's rows.
+        const size_t below = tile == kinds.wide && kinds.half != kKernels ? dev_.profile.stand_in_rows_from : 2;
+        const auto on_exact = [&](const RowRun& n) { return runs.n ? n.extent < below : n.extent == 1; };
         size_t begin = 0;
         for (size_t r = 0; r < all.n; ++r) {
             size_t end = all.runs[r].end;
             if (end <= begin || end > nbatch) throw std::runtime_error(Api::prefix + "row runs out of order or past the call");
-            const bool column = all.runs[r].extent == 1;
+            const bool column = on_exact(all.runs[r]);
             const size_t tiles = split_tiles_of(all.runs[r].extent);
-            const auto same = [&](const RowRun& n) { return (n.extent == 1) == column && (column || kinds.wide == kKernels || split_tiles_of(n.extent) == tiles); };
+            const auto same = [&](const RowRun& n) { return on_exact(n) == column && (column || tile != kinds.wide || split_tiles_of(n.extent) == tiles); };
             while (r + 1 < all.n && same(all.runs[r + 1]) && all.runs[r + 1].end > end && all.runs[r + 1].end <= nbatch) end = all.runs[++r].end;
             const size_t rows = end - begin;
             float* yr = y + begin * nout;
@@ -7126,6 +7191,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         return {tk.two[form][build], tk.two_rows[form][build]};
     }
     void generic_kernels(bool on) override { generic_ = on; }
+    void relaxed_numerics(bool on) override { relaxed_ = on; }
     // The gfx906 set's Q4_K tile (rocm/sets/gfx906) in place of the generic 8-bit tile on a call the generic tile runs unsplit, one launch a projection over the whole inner dimension.
     // False where it cannot run: silently on a device without the set or a call of fewer than 16 rows, which the generic tile takes by choice, and each other kind of reason reported on stderr once.
     bool q4k_tile8_gfx906(const Proj* proj, size_t nproj, const uint8_t* q, const float* d, const void* xs, unsigned xrow, unsigned xblock, size_t at, size_t rows, size_t nblk, int add, bool lt8) {
@@ -7426,7 +7492,8 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     }
     // Kernels whose arguments or grid follow the decode position: a ring slot, the count of pooled groups or the first row an index pool writes, so no two tokens' runs share an exec (docs/src/backends-gpu.md, Runs).
     static constexpr bool positional(Kernel k) {
-        return k == kCompressPool || k == kIndexerScores || k == kIndexerScoresTile || k == kIndexerScoresInt || k == kTopkRows || k == kKvIndexPool;
+        return k == kCompressPool || k == kIndexerScores || k == kIndexerScoresTile || k == kIndexerScoresInt || k == kTopkRows || k == kKvIndexPool ||
+               k == kKvIndexScores || k == kKvIndexScoresTile || k == kKvIndexSelect || k == kKvIndexSelectWide || k == kKvIndexSelectCoop;
     }
     // A fused step's launch, which writes only the outputs moe_step forgets after it.
     void launch_step(Kernel k, unsigned gx, unsigned gy, const Args& args, unsigned threads = kThreads) {
@@ -8036,6 +8103,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     double launch_ms_ = 0;   // the host's time in flush's launches (host_times)
     typename Api::Module module_ = nullptr, int16_module_ = nullptr, dot_module_ = nullptr, tile_module_ = nullptr, set_module_ = nullptr;
     bool generic_ = false;   // --kernels generic: the generic kernels and the file's rows in place of the gfx906 set
+    bool relaxed_ = false;   // --numerics relaxed: permit reordered prompt tiles (BF16 wide stand-in) with their own frozen HF budget
     unsigned set_said_ = 0;  // the set tile's fallback kinds already reported, a bit each
     BufferPtr parts_;  // attention's chunk partials, grown as calls need
     BufferPtr gdn_scratch_;   // mi50-qwen4: the chunked delta rule's per (chunk, head) products (gated_delta_rule)
@@ -8101,12 +8169,12 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     const bool scores_tile_on_ = !std::getenv("LLMX_NO_SCORES_TILE");
     const bool no_entry_ = std::getenv("LLMX_NO_ENTRY") != nullptr;
     const bool select1k_on_ = !std::getenv("LLMX_NO_SELECT1K");
+    const size_t coop_from_ = [] { const char* e = std::getenv("LLMX_COOP_FROM"); return e ? std::strtoull(e, nullptr, 10) : size_t(0); }();   // mi50-qwen4: A/B of the selection forms
+    const bool sel_debug_ = std::getenv("LLMX_SEL_DEBUG") != nullptr;
     const int sparse_decode_ = [] { const char* e = std::getenv("LLMX_SPARSE_DECODE"); return !e ? 0 : !std::strcmp(e, "g4") ? 1 : !std::strcmp(e, "g8w") ? 2 : 0; }();   // mi50-qwen4: decode sparse attention build
     const size_t scores16_min_ = [] { const char* e = std::getenv("LLMX_SCORES16_MIN"); const size_t n = e ? std::strtoul(e, nullptr, 10) : 1; return n < 1 ? size_t(1) : n; }();   // mi50-qwen4: the fewest rows the fork's score kernels take (1: decode rows on llmx_kv_index_scores_p too, the same ids, 384 -> 171 us a token at 32k)   // mi50-qwen4: the indexer selection of a few rows in one launch (select_kv)   // mi50-qwen4: hyper-connection mixes without the entry rule (hyper_mix)   // mi50-qwen4: upstream's prompt score tile (select_kv), else the fork's 64-row kernels   // mi50-qwen4: prompt indexer scores, 8 lanes a group (select_kv)
     const bool wide_prompt_on_ = !std::getenv("LLMX_NO_WIDE_PROMPT");   // mi50-qwen4: F32 / BF16 prompt products on the wide tile (prompt_tile)
     const bool sel_stats_ = std::getenv("LLMX_SEL_STATS") != nullptr;   // mi50-qwen4 debug: prompt rows' selection overlap (sparse_attention)
-    const bool qsa_prep_on_ = !std::getenv("LLMX_NO_QSA_PREP");   // mi50-qwen4: a QSA layer's norm-ropes and KV write as one launch (qsa_prep)
-    const bool gated_merge_on_ = !std::getenv("LLMX_NO_GATED_MERGE");   // mi50-qwen4: the output gate in the sparse merge (sparse_attention_gated)
     const bool fused_step_on_ = std::getenv("LLMX_FUSED_STEP") != nullptr;   // mi50-qwen4: the fused step's gate/up and down as one launch (moe_step); opt-in: tg128 121.5 off vs 120.2 on (tools/mi50/README.md)
     const bool fused_pre_on_ = std::getenv("LLMX_FUSED_PRE") != nullptr;   // mi50-qwen4: the fused step's down loads its weights before the wait (down_pre); opt-in, slower than v1 (tools/mi50/README.md)
     const bool rbmoe_on_ = std::getenv("LLMX_RBMOE") != nullptr;   // mi50-qwen4: the decode step's gate/up and down on kernels/mi50_rbmoe.h (Ruby's split of the work on the file's rows); opt-in: slower (tools/mi50/README.md)

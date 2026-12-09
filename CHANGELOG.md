@@ -10,6 +10,8 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 
 ### Added
 
+- `--numerics relaxed` runs BF16 prompts up to 2.3x faster on ROCm; the default `exact` keeps exact F32 sums ([precision](docs/PRECISION.md)).
+- Qwen4's updated official MTP head loads as published; about 1.5x decode on code ([Qwen4 files](docs/QWEN38-FLASH.md#14-qwen4-files)).
 - MI50 runs its gfx906 kernel set by default with the same results, and `--kernels generic` turns it off ([USAGE](docs/USAGE.md)).
 - At int8 on MI50, Qwen4 Q4_K matrices are repacked in place for faster decode ([Q4_K repack](docs/src/backends-gpu.md#q4_k-repack)).
 - `--lookup-storage host` keeps a model's lookup tables in host memory and copies each pass's rows to the GPUs, freeing their memory ([usage](docs/USAGE.md)).
@@ -33,6 +35,11 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 ### Changed
 
 - `--lookup-storage auto` keeps a table the GPUs cannot hold in host memory where it fits ([usage](docs/USAGE.md)).
+- Qwen4-35B-A3B Q8_0 decodes 6 to 11% faster at 2k-16k depth on two MI50s via one-launch cooperative top-k selection ([GPU kernels](docs/src/backends-gpu.md)).
+- Flash-Next decodes about 7% faster on four MI50s at `--tensor-width 4` ([GPU kernels](docs/src/backends-gpu.md)).
+- File-backed lookup tables split store and I/O locks and prefetch the next prompt slice ahead ([weight rows](docs/src/model-weight_rows.md)).
+- `serve` over four MI50s decodes four requests 16 to 22% faster on Qwen4, Qwen3.8-Flash-Next and Qwen3.8-27B ([stage rounds](docs/MULTI-DEVICE.md)).
+- While `serve` reads a long prompt, replies decode about 2.7x faster; its first token comes about 30% later ([SERVER](docs/SERVER.md#the-service-rule)).
 - Qwen4-35B-A3B decodes up to about 2% faster at int8 on two MI50s ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q8_0 decodes 5 to 10% faster at int8 on two MI50s ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B prompts of 269 and 512 tokens read 11 to 27% faster on two MI50s at tensor width 2 ([tensor split](docs/TENSOR-SPLIT.md)).
@@ -40,6 +47,8 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 - Qwen4-35B-A3B reads prompts faster after a long context on two MI50s at int8, about 15% at 16k tokens ([GPU kernels](docs/src/backends-gpu.md)).
 - Linear-attention prefill on ROCm removes `llmx_gated_delta_rule` spills (+1.5 to 1.8% on long Qwen4 prompts) ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q8_0 decodes 4 parallel requests about 10% faster at int8 on two MI50s ([GPU kernels](docs/src/backends-gpu.md)).
+- Qwen4-35B-A3B reads prompts after a long context about 18% faster again on two MI50s at int8 ([GPU kernels](docs/src/backends-gpu.md)).
+- Qwen4-35B-A3B Q8_0 decodes 3.8 to 7.8% faster on two MI50s at int8 via fused QSA ops and decode graph caching ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B prompts of 1500 to 2048 tokens read 11 to 17% faster at int8 on two MI50s over ROCm ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B prompts read about 1.5% faster on two MI50s over ROCm ([GPU kernels](docs/src/backends-gpu.md)).
 - Qwen4-35B-A3B Q4_K_M prompts read up to 5% faster on two MI50s at `--dtype int8` ([GPU kernels](docs/src/backends-gpu.md)).
@@ -57,6 +66,7 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 - A tensor group keeps a lookup table on its cards, whole or split by rows, in place of reading it from the file ([TENSOR-SPLIT](docs/TENSOR-SPLIT.md)).
 - `--lookup-storage auto` tries the devices again at the default prompt chunk before it reads a table from its file ([usage](docs/USAGE.md)).
 - ROCm decodes Qwen4 and DeepSeek-V4.1 in graph runs again, which an embedding of several ids a row had turned off ([Runs](docs/src/backends-gpu.md)).
+- Inkling-2-Mini encodes a 1080p image on one MI50 under ROCm in 1.83 s, not 12.29 s, 1 s less with `--numerics relaxed` ([tuning](docs/DEVICE-TUNING.md)).
 - Prompts at 16k context on the MI50 (gfx906) run about 2% faster on ROCm ([kernel](docs/src/backends-gpu.md)).
 - ROCm decode of Qwen 3.5-family models on MI50 is up to 1% faster, with earlier products in the delta step ([DEVICE-TUNING](docs/DEVICE-TUNING.md)).
 - On MI50, small Q4_K expert groups do less work during prompt processing ([GPU kernels](docs/src/backends-gpu.md)).
@@ -111,6 +121,9 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 
 ### Fixed
 
+- `llmx logits` reserves KV for its prompt, not the whole context, which ran Qwen3-8B out of memory on a Radeon VII ([CLI](docs/src/cli-main.md)).
+- A request paused inside a block on a hybrid model and evicted to host memory comes back without recomputing its history ([Server](docs/SERVER.md)).
+- `serve` drafting no longer switches itself off after a slow pass ([server](docs/SERVER.md)).
 - `bench --model --seqs N` no longer runs out of device memory at long prompts ([CLI](docs/src/cli-main.md)).
 - An idle `serve` no longer holds its lock while it takes host cache memory ahead, which kept new requests waiting up to 42 s ([server](docs/src/server.md)).
 - Decode over two R9700 cards on Windows no longer runs at the idle clock ([Vulkan backend](docs/src/backends-vulkan.md)).

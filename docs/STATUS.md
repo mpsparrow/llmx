@@ -1,5 +1,59 @@
 # llmx - Development Status
 
+## Gate BF16 wide stand-in tile behind `--numerics relaxed` (2026-12-09, branch fix/684-numerics-relaxed on stack178 6cf3a1f73; landed with land-20261208b by fast-forward)
+
+- **Goal:** keep default `--numerics exact` bit-identical to `main` on every model (preventing the Qwen4-35B-A3B Q8_0 17,449-token indexer top-k flip caused by `llmx_bf16_tile_wide`'s F32 sum reorder) while retaining the 2x Inkling-2-Mini encode and 2.3x Qwen3.5-0.8B BF16 prefill speedups as an opt-in under `--numerics relaxed`.
+- **Done:** added `--numerics exact|relaxed` (default `exact`) across `src/cli/main.cpp`, `Backend::relaxed_numerics(bool)` (`src/backends/backend.hpp`), `GpuBackendCore::relaxed_` (`src/backends/gpu/backend_core.hpp`), `docs/USAGE.md`, `docs/PRECISION.md`, `docs/src/backends-gpu.md`, and `tests/flags.py`; gated `llmx_bf16_tile_wide` in `prompt_tile` on `relaxed_`. `tests/twin_checks.hpp` and `tests/backend_rocm.cpp` pin default BF16 prompts to `llmx_matmul_rows_bf16` (`memcmp == 0` vs F32, 0 launches of `llmx_bf16_tile_wide`) and verify `llmx_bf16_tile_wide` under `relaxed_numerics(true)` across `stand_in_rows_from` and `RowRuns`.
+- **Checked:** MI50 ROCm `llmx 0.2.1+g7f156297e225` (`acab8b1506c97a8d`, only comment/STATUS.md text changed since): `backend-rocm twins` PASS (`tile_checks` exact default `0` wide-tile launches + relaxed `llmx_bf16_tile_wide` + `wide_tile`); Qwen4-35B-A3B Q8_0 17,449-token prompt (`rocm:0,rocm:1`, `--dtype int8 --tensor-width 2`, `-n 64`): default `--numerics exact` matches `main` 64/64 ids (`432,29201,1116,1292,...`, `pp 2731.54`, `tg 126.35`), `--numerics relaxed` reproduces unpatched stack178 64/64 ids (`613,261,29201,998,...`, `pp 2748.21`, `tg 127.83`); Inkling-2-Mini Q8_0 greedy 32/32 ids match across `main`, `exact`, and `relaxed`; the build host `dead-code`, `docs`, and `flags` (RED on base `6cf3a1f73`, GREEN on head).
+- **Left:** nothing for this change; it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below). Measured there on one MI50, relaxed saves about 1 s per 1080p image in `generate` (about 2.5 s an extra image against the default's 3.5 s), and the default encodes one in 1.83 s against main's 12.29 s.
+
+## Qwen4 QSA single-row fusions and HIP graph caching (2026-12-08, branch perf/qsa-c1-small-ops on main fc1adf9a2; landed with land-20261208b by fast-forward)
+
+- **Goal:** cut single-stream decode overhead in Qwen4 QSA layers on ROCm gfx906 (fusing sparse merge+gate+twin, q/k/index-query norm+RoPE+KV+aux write, and 1-row BF16 projection groups, while keeping QSA decode passes inside cached HIP graph runs).
+- **Done:**
+  - `Backend::gated_sparse_attention` (default calls `sparse_attention` + `output_gate`); GPU core fuses output gate and optional twin into `llmx_sparse_attention_vec_merge_gated` and `llmx_sparse_attention_vec_merge256_gated` (`25 VGPR, 35 SGPR, 0 B scratch, 0 spills` on gfx906).
+  - `Backend::norm_rope_kv_aux` (`NormRopeKvAux`, default calls `norm_rope_partial` x2/x3 + `kv_write`); GPU core fuses q/k/optional index-query norm+RoPE with KV and raw auxiliary key writes into `llmx_norm_rope_kv_aux` (`14 VGPR, 60 SGPR, 0 B scratch, 0 spills`).
+  - GPU core `project_group` fuses 1-row BF16 projection groups on one input into `llmx_matmul_group_bf16` (`80 VGPR, 32 SGPR, 0 B scratch, 0 spills`, `exact_wave` bits).
+  - `llmx_kv_index_all` reads each view's history length from the pass-argument buffer (`pass_arg`), and `positional(k)` covers `kKvIndexScores`, `kKvIndexSelect` and `kKvIndexSelectWide`, so QSA decode passes stay in cached HIP graph runs (1200/15 graphs at p512 tg64 and 1952/0 rebuilds at d2200 tg64 vs main's 1000/88 and 1034/74).
+  - `qwen4exp` QSA layers call `norm_rope_kv_aux` and `gated_sparse_attention`.
+- **Unit and ISA checks on gfx906:** `rocm_isa.py` PASS (all 4 new kernels 0 B scratch, 0 spills); `llmx-kv-selection-test --device rocm:0` PASS; `llmx-backend-rocm-test attention` (`fused_norm_rope_kv_aux`, `gated_sparse_attention_bits`) and `types` (`grouped_bf16_1row_bits`) PASS with bit-exact outputs and required launch counts; `dead-code` and `docs` PASS.
+- **Witness** (Qwen4-35B-A3B Q8_0, two MI50s, tensor width 2, int8, d2200 8 tokens): total dispatches drop from 4,316 to 3,772 (-68 dispatches/token, -12.6%), with `llmx_sigmoid_mul`, unfused QSA `norm_rope`/`kv_write`/aux `copy`, and unfused `llmx_matmul_bf16` at 0 ms; `merge256+sigmoid_mul` -30.1%, `norm_rope+kv_write+copy` -72.1%, `matmul_bf16 -> matmul_group_bf16` -40.2%.
+- **Timing** (Qwen4-35B-A3B Q8_0, two MI50s, tensor width 2, `--dtype int8 --lookup-storage device`, 3 interleaved rounds against main `fc1adf9a2` `0.2.1+gfc1adf9a2461` and same-file layout control `d8db5c75` `0.2.1+gd8db5c75e0d8`; candidate `0.2.1+gb90cda7a4ace`; host contention balanced across arms, median local idle 74%/72%/73% for M/B/C):
+
+  | cell | metric | main (tok/s) | control (tok/s) | candidate (tok/s) | vs main | vs control | rounds B>M / B>C |
+  |---|---|---|---|---|---|---|---|
+  | `gl` (`pp1499`, `tg256`) | `tg` | 117.50 | 117.58 (+0.07%) | 126.06 | +7.29% | +7.21% | 3/3 / 3/3 |
+  | `gl` (`pp1499`, `tg256`) | `pp` | 2963.60 | 2967.29 (+0.12%) | 2964.63 | +0.03% | -0.09% | 2/3 / 2/3 |
+  | `gs` (`pp269`, `tg256`) | `tg` | 118.32 | 117.27 (-0.89%) | 122.80 | +3.79% | +4.72% | 2/3 / 3/3 |
+  | `gs` (`pp269`, `tg256`) | `pp` | 1684.96 | 1684.54 (-0.02%) | 1665.20 | -1.17% | -1.15% | 0/3 / 1/3 |
+  | `d2200` (`pp64`, `tg128 @ d2200`) | `tg` | 114.29 | 114.04 (-0.22%) | 122.50 | +7.18% | +7.42% | 3/3 / 3/3 |
+  | `d2200` (`pp64`, `tg128 @ d2200`) | `pp` | 899.43 | 898.70 (-0.08%) | 905.62 | +0.69% | +0.77% | 3/3 / 3/3 |
+  | `b2048` (`pp2048`, `tg128`) | `tg` | 127.31 | 128.04 (+0.57%) | 137.18 | +7.75% | +7.14% | 3/3 / 3/3 |
+  | `b2048` (`pp2048`, `tg128`) | `pp` | 3125.73 | 3130.11 (+0.14%) | 3131.99 | +0.20% | +0.06% | 3/3 / 2/3 |
+  | `b512` (`pp512`, `tg16`) | `tg` | 127.44 | 128.49 (+0.82%) | 137.01 | +7.51% | +6.63% | 3/3 / 3/3 |
+  | `b512` (`pp512`, `tg16`) | `pp` | 2256.75 | 2263.87 (+0.32%) | 2257.93 | +0.05% | -0.26% | 2/3 / 1/3 |
+
+  Greedy token IDs are 18/18 byte-identical across M, B and C on `gl` (9/9) and `gs` (9/9).
+- **Left:** nothing for this change; it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below).
+- **Gotchas:** removing `write_aux`'s host D2D copy without keeping `llmx_kv_index_all`'s `hist` in `pass_arg` lets per-step `v.length` split every QSA graph run; both the `pass_arg` read and `positional(k)` entries are required together.
+
+## Qwen4 MTP update (2026-12-08, branch qwen4/mtp-update-r on main bbffe43e9; landed with land-20261208b by fast-forward)
+
+- **Goal:** Qwen4-35B-A3B drafts with the updated official MTP head as unsloth publishes it, `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (Apache-2.0, Hub sha256 09ee7bbe...), which main refuses: it leaves out `qwen4exp.expert_weights_norm` and `qwen4exp.ssm.output_gate_activation`. It also types ids 248060 to 248065 control (3) where llmx's conversion types them user defined (4), which main's pairing already admits, as the tokenizer reads both kinds of special alike.
+- **Done:** Qwen4Exp's `normalize_drafter` takes a scalar key a released export omits from the target, which the joined model reads anyway; an omitted array stays refused, as a per-block array carries the export's own MTP entry. `qwen4exp-mtp` covers both and fails on main (the test commit). This replaces PR 895 (branch qwen4/mtp-update on main 3e7290c0a), which also dropped `tokenizer.ggml.token_type` from the pairing; main's DFlash2 change since then compares the types with control and user-defined interchangeable, which admits this file and still refuses a token that turns from ordinary to special, so the comparison stays (a read-only review agreed: an ordinary-to-special change marks another vocabulary revision, and the tokenizer reads it differently). 895's refusal wording for arrays is likewise superseded by main's, which names the first differing entry with both values.
+- **Measured** (MTPUP1, 2026-12-07; Qwen4-35B-A3B Q8_0, llmx's conversion, two MI50s, ROCm, `--tensor-width 2 --dtype int8 --lookup-storage device`, generate greedy `--ignore-eos`, 384 tokens, median of 3 rotated rounds; every arm main fc1adf9a2, `llmx 0.2.1+gfc1adf9a2461`, sha256 926b11e8...; the new head through a copy whose metadata only was aligned, since main refused the file; no contention monitor ran):
+
+  | prompt | plain tok/s | old head, depth 2 / 3 | new head, depth 2 / 3 / 4 | new at default depth 3 / plain | mean accepted at depth 3, old -> new |
+  |---|---|---|---|---|---|
+  | code | 118.9 | 149.7 / 137.4 | 169.2 / 178.9 / 175.5 | 1.50x | 2.62 -> 3.38 |
+  | chat | 119.0 | 124.9 / 116.7 | 143.6 / 131.4 / 123.3 | 1.10x | 2.23 -> 2.50 |
+  | prose | 120.1 | 119.1 / 106.7 | 127.2 / 118.7 / 98.0 | 0.99x | 2.02 -> 2.26 |
+
+  The old head is llmx's sidecar of the earlier official `mtp.*` weights. Every drafted reply's ids equal plain's in all 63 runs. The default `--draft-max` stays 3 by the owner's decision of 2026-12-08: the draft length already adapts to each request's acceptance, and 3 is mostly better on coding; docs/QWEN38-FLASH.md (1.4 Qwen4 files) recommends the default and gives these figures as information only.
+- **Gates:** `qwen4exp-mtp` fails on the test commit's CPU build (`llmx 0.2.1+g1979ea92f09b`, sha256 7365300f...) with "Qwen4Exp MTP sidecar incompatible metadata qwen4exp.expert_weights_norm" and passes on the change. At the change's CPU build, `llmx 0.2.1+g7c6b5f7bf614`, sha256 c8c55d96... (the head differs from it only in this STATUS entry and its commit message), CTest passes 95/95 (server-resume-device skips without a device) and the suite's `drafters`, `docs` and `dead-code` pass. On two MI50s (`--device rocm:0,rocm:1 --tensor-width 2 --dtype int8 --lookup-storage device`, greedy `--ignore-eos`, 128 tokens), the ROCm build of the same revision, sha256 3d2761e4..., loads the original unsloth file (sha256 09ee7bbe...) and the drafted text equals plain's on code, chat and prose at `--draft-max` 2 and 3, all 9 runs exiting 0.
+- **Left:** nothing for this change; it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below).
+- **Gotchas:** a pairing rule that admits a released file must still refuse what changes the target's text handling; the types the tokenizer reads alike are the only ones that may differ.
+
 ## Automatic lookup storage takes host memory before the file (2026-12-07, branch fix/lookup-auto-host on the landing stack stack176 edeedfa1f; landed with land-20261208 by fast-forward)
 
 - **Goal:** a user's Qwen3.8-Flash-Next serve on four MI50s read every pass's rows of its 28.8 GB lookup table from the file, and `auto` does the same wherever no device holds the table, as at `--layer-shares 1,1`; by owner decision 2026-12-07 `auto` keeps a table on the devices whenever it fits there beside the fitted KV budget (the Qwen4 Q8_0 serve on two MI50s stays on the devices), else holds it whole in host memory where the host's free memory less `--host-cache-bytes` holds it, else reads it from the file.
@@ -20,6 +74,166 @@
   At the user's flags `auto` keeps the table on the devices on main and on the head alike, as the owner's order asks, at a pool of 131072 tokens. At `--layer-shares 1,1` the head's `auto` takes host ("host memory holds it and no device does beside the automatic KV floor of 8192 tokens: split: rocm:0+rocm:3 needs 35.99 GiB for layers 0-23 and has 31.71 GiB free"), where main's reads the file (main's bench at those shares). Host storage runs cold chat 2.1x and cold tool 1.7x the file's rate at the same pool, and reads nothing from the file. Chat text is identical in every arm (md5 882ebf7ed511); the tool request's text differs between two runs of main's own binary at the same placement, one with `--timing`, so it is no identity check.
 - **Left:** it landed with the landing stack land-20261208, whose gates are recorded there (Landing stack land-20261208, below). A real tiered lookup cache (device hot rows, host warm rows, file cold, promotion and demotion by use) is designed separately.
 - **Gotchas:** host memory for a whole table is the memory the host can still take at load (a container's limit included), so a host short of table plus `--host-cache-bytes` reads the table from its file under `auto`; the half-of-`--host-cache-bytes` rule is only for a file table's hot rows.
+## Logits KV sized to the prompt (2026-12-08, branch fix/logits-fit on main 3e7290c0a; landed with land-20261208b by fast-forward)
+
+- **Goal:** `llmx logits` of Qwen3-8B-Q8_0 on the Radeon VII (`--device vulkan:0 --dtype auto`) ran out of device memory on a 545259520-byte allocation while `generate` of the same prompt fit. `cmd_logits` passed `open_model` no history, so the fit budgeted KV for the model's whole context, 40960 tokens and about 6 GB, backed whole at load; the Windows AMD driver states 95% of the heap as its budget whatever the desktop holds (docs/src/backends-vulkan.md), so the fit believed it held.
+- **Done:** `prompt_history` (src/cli/main.cpp) is the one owner of a prompt command's history, the text's tokens, raw or in the chat template, and the tokens after them; `generate` passes it `-n` and `logits` the count of the `--then-ids` ids. `open_logits` holds the logits load and its prompt, reads the `--then-ids` file before the load, which now fails before the model is read, and checks the ids against the model's vocabulary after it. An image prompt keeps the whole context's budget, as `generate`'s does, since its tokens are known only once its encoder reads it, after the load.
+- **Failing test first:** CTest `cli-output`'s `logits_kv_fits_prompt` fails on the test commit, a 6-token run budgeting 2048 tokens (1048576 B), and passes on the fix.
+- **Gates:** Windows Release build with Vulkan, `--version` llmx 0.2.1+g7648cf8664e1 (the head differs from it by one CHANGELOG line); CTest 124 of 125 first run, `vulkan-lifetime` failed its hold timing at `-j4` beside other work and passed alone under the Radeon VII lock; suite `docs,dead-code` pass; `llmx logits` of Qwen3-8B-Q8_0 on the Radeon VII exits 0 where main 3e7290c0a fails; landing_gate ids against main on Qwen3-0.6B-Q8_0 (vulkan:0, auto) every row SAME, 8B generate SAME at 8 and 2158 tokens, 8B logits main fails and the fix prints them. It lands by fast-forward.
+- **Left:** it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below). A follow-up: `build_fitted` (src/model/place.hpp) could rebuild with fewer KV tokens when the default whole-context budget fails to allocate, so a command without a history degrades rather than fails where a driver overstates its budget.
+- **Gotchas:** `perplexity` also opens its model without a history and so budgets the whole context; its windows of `--ctx-size` would be its history, a follow-up not taken here.
+## A paused request's own copy inside a block (2026-12-08, branch fix/cache-tail-copy on main 3e7290c0a; landed with land-20261208b by fast-forward)
+
+- **Goal:** on a model that keeps a state, a request paused inside a block and evicted had no host copy (`copy_length` takes whole blocks), so its resume recomputed its whole history; `resumed_by_fork` at the 550th pass recomputed 851 tokens on main.
+- **Done:** `Model::save_host` and `restore_host` take a length inside a block on a model with a state, copying the tail block with the whole ones (docs/src/model-history.md). The cache copies a paused request's own donor whole (`tail_length`, `Donor::own`, `HostDonor::own`), and `enter` promotes that copy and takes it back whole; no lookup, boundary, reuse miss or disk write reads it (docs/SERVER.md, docs/src/server.md). Tests: `host_tail_round_trip` in `llmx-arch-qwen35-test`, the qwen4exp host snapshot cut inside a block, `resumed_by_fork` at passes 50 and 550.
+- **Gates** (gated head 4c458cb4a, whose tree differs from this branch head in two shortened comments, one in history.hpp and one in server_spec.cpp; main 3e7290c0a; builds of both are `0.2.1+g4c458cb46bdc` and `0.2.1+g3e7290c0ab6d`; gate containers had 4 CPUs, Vulkan runs one MI50 each, renderD128 to renderD134, never renderD137):
+
+  | check | result |
+  |---|---|
+  | failing test first, on main | `host_tail_round_trip` (3 checks), the qwen4exp cut inside a block and `resumed_by_fork` at pass 550 (851 tokens recomputed) fail on main 3e7290c0a and pass on the fix |
+  | `llmx-arch-qwen35-test`, `reference-consumer`, `llmx-server-spec-test` | pass; server-spec 160739 checks, `resumed_by_fork` at 550 recomputes 0 tokens |
+  | CTest, CPU build | 95 of 95 pass, every skip listed |
+  | CTest, Vulkan build | 124 of 124 pass in two runs, tests 1 to 117 (117 passed, none skipped) and 117 to 124 (8 passed); one run's 1450 s limit ended it as test 118 started |
+  | suite `server` on an MI50 with `--device vulkan:0` | PASS in 193.8 s, 0 skips |
+  | server-spec three times, CPU | pass all three |
+  | Qwen3-0.6B Q8_0 against main, greedy ids, logits, per-token, lookup, 4 short prompts and a 2158-token prompt | SAME in every line on cpu f32, cpu auto, vulkan:0 f16 and vulkan:0 auto |
+  | `docs` and `dead-code` on this head (CPU build of 4c458cb4a, as only comments differ) | both PASS, 0 findings |
+  | share3b check (share3b b48dca2b with this change's two commits cherry-picked in a scratch clone, conflicts in server_spec.cpp, TESTS.md and STATUS.md resolved to the new test) | `resumed_by_fork` recomputes 0 tokens at pass 50 with a 641-token b prompt and at pass 550 |
+
+  No per-pass code changes, so no timing round was taken: the change is in `Model::save_host`, `restore_host` and the cache's eviction and promotion, which run at a pause and a resume.
+- **Left:** nothing for this change; it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below).
+- **Gotchas:** an own host copy keeps the request's donor id; its promoted device donor takes a new id and is found by `own_donor` through `on_host`.
+## Flash-Next serve price lockout (2026-12-08, branch fix/price-clamp-every-cell on main 3e7290c0a; landed with land-20261208b by fast-forward)
+
+- **Goal:** the user's Qwen3.8-Flash-Next serve over four MI50s (lookup and MTP drafting, `--lookup-storage file`) ran plain steps for about 100 passes at a time: a verify width's first priced measure stalled, a host cache job or a lookup read running beside it, the price table took it alone and priced drafting out, and a width priced out is not measured again until its cell ages.
+- **Done:** a decode price cell is priced from the lesser of its second and third measures, and an aged cell again from the lesser of its next two (`PriceTable::observe`, `Cell::held`); later measures keep the `kOutlier` clamp. `spec::PassTimes::pass` takes a width's second and third passes as their lesser by the same rule, since one stalled pass gave the line a slope that priced wider passes out on its own. A stage's price leaves out the recording's waits for lookup rows and in sums, never below its device time, and the time reported keeps them (`ServiceRecord::measure`). A band whose plain width aged now runs two plain passes to price it again. sampler `stalled_first_price` and `price_without_waits` fail on main and pass with the fix; `first_measure`, `aged_cells`, `pass_price`, `inverted_widest` and server-passes `service_by_hand` take the third measure.
+- **Gates:** CPU CTest on the branch build 95 of 95 (server-passes-cpu included, server-resume-device skipped); sampler on the failing-test commit fails (stalled_first_price: 30 of 30 passes plain after the stalls) and passes on the branch; the suite's server component passes with --device vulkan:0 on an MI50 (Vulkan build of the branch); dead-code passes and docs passes on the tree that lands.
+  Serve timing under a host load of about 25 on 16 cores that was not ours, so the figures carry that noise: the four-MI50 Flash-Next serve (the user's flags, tensor width 2, int8, lookup and MTP, cold chat then tool) and Qwen4-35B-A3B Q8_0 over two MI50s, 3 interleaved rounds main against branch (2 for the host and device storage arms).
+  Flash-Next mean tok/s main to branch: file chat 62.2 to 64.1, tool 63.1 to 86.9 (main's round 1 tool ran at 24.0 tok/s, 163 ms a pass); host chat 65.1 to 70.8, tool 77.1 to 81.1; device chat 63.0 to 67.3, tool 90.0 to 92.2.
+  Plain steps a request on main reached 114 and 223 (host), 92 and 84 (device), 11 (file); on the branch no Flash-Next request had more than 5.
+  Qwen4 Q8_0 chat 48.3 to 55.2 tok/s and tool 71.6 to 93.0; main ran 75, 223 and 206 plain steps on chat, the branch 87, 47 and 37, still more than Flash-Next.
+  The chat text is identical (same md5) in every arm and round; the tool request is sampled, so its text differs between runs of one arm.
+  Free host RAM after load: file 29 to 36 GB, device 36 to 39 GB, host storage 9 to 11 GB; every arm loaded.
+- **Left:** it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below). Qwen4 chat still shows plain steps, to look at.
+- **Gotchas:** `sum_ms` is the host's time in sum calls, which may grow with rows on a tensor group; if Qwen4 at tensor width 2 is slower, leave out only the lookup waits.
+## One-launch cooperative multi-block QSA top-k selection (2026-12-08, branch perf/kv-index-select-coop on main 3e7290c0a; landed with land-20261208b by fast-forward)
+
+- **Goal:** replace the launch-bound 5-dispatch wide selection (`llmx_kv_index_select_wide`) and single-block 8-pass selection (`llmx_kv_index_select`) at depth with a one-launch cooperative multi-block 11-11-10 radix top-k kernel on gfx906 (`DeviceProfile::select_coop_from`).
+- **Done:**
+  - `src/backends/gpu/kernels/f32.gpu`: added `llmx_kv_index_select_coop` (`30 VGPR, 74 SGPR, 0 B scratch, 0 spills` on gfx906) using vectorized `uint4` bin reads (`select_pick_coop`), register-held score bits up to 512 groups/slice, wave-reduced greater/equal counts, and `port.h` cooperative grid barriers across up to 32 co-resident slices/row; aligned `kSelectRowWords` to 5124 with 16-word per-row barriers (`kSelectBarWords`) inside `select_state_` (zero between calls, zero new buffers).
+  - `src/backends/gpu/backend_core.hpp`, `src/backends/device_profile.hpp`: added `DeviceProfile::select_coop_from` (`512` on MI50/MI60 HIP, off elsewhere), co-residency check via `resident()`, `select_state_` scratch reservation, and `positional(k)` entry for `kKvIndexSelectCoop`.
+  - `tests/kv_selection.cpp`: verified `llmx_kv_index_select_coop` crossover, multi-row views and tied-score cuts bit-exact against `llmx_kv_index_select`.
+- **Unit, ISA and Witness checks on gfx906:**
+  - `rocm_isa.py` PASS (`llmx_kv_index_select_coop`: `30 VGPR, 74 SGPR, 0 B scratch, 0 spills`).
+  - `llmx-kv-selection-test --device rocm:0` PASS (`1,220,827` checks).
+  - `dead-code` and `docs` PASS.
+  - Witness (Qwen4-35B-A3B Q8_0, 2x MI50, `tw2`, `int8`, `P=64`, `n=4`): at `d8192`, `pp` `1.980 -> 1.114 ms` (`-43.7%`) and `tg` `1.957 -> 1.224 ms` (`-37.4%`, `-183 us/tok`); at `d16384`, `pp` `3.952 -> 1.225 ms` (`-69.0%`) and `tg` `3.975 -> 1.313 ms` (`-67.0%`, `-666 us/tok`), with zero `llmx_kv_index_select` or `llmx_kv_index_select_wide` launches.
+- **Timing** (Qwen4-35B-A3B Q8_0, 2x MI50, `tw2`, `--dtype int8 --lookup-storage device`, 3 interleaved rounds per cell against main `0.2.1+g3e7290c0ab6d` and same-file layout control `0.2.1+gc472110e852d`; candidate `0.2.1+g98299c51872a`; balanced contention: median lidle M 61% / B 62% / C 62%):
+
+  | cell | metric | main (tok/s) | control (tok/s) | candidate (tok/s) | vs main | vs control | rounds B>M / B>C |
+  |---|---|---|---|---|---|---|---|
+  | `d16384` (`pp64`, `tg128`) | `tg` | 107.40 | 108.31 (+0.85%) | 119.49 | +11.26% | +10.32% | 3/3 / 3/3 |
+  | `d16384` (`pp64`, `tg128`) | `pp` | 842.74 | 842.25 (-0.06%) | 861.87 | +2.27% | +2.33% | 3/3 / 3/3 |
+  | `d8192` (`pp64`, `tg128`) | `tg` | 110.90 | 111.99 (+0.98%) | 122.21 | +10.20% | +9.13% | 3/3 / 3/3 |
+  | `d8192` (`pp64`, `tg128`) | `pp` | 885.40 | 885.13 (-0.03%) | 901.74 | +1.85% | +1.88% | 3/3 / 3/3 |
+  | `d2200` (`pp64`, `tg128`) | `tg` | 116.18 | 114.89 (-1.11%) | 123.13 | +5.98% | +7.17% | 3/3 / 3/3 |
+  | `d2200` (`pp64`, `tg128`) | `pp` | 927.52 | 930.13 (+0.28%) | 937.31 | +1.06% | +0.77% | 3/3 / 2/3 |
+
+  Note: on `main 3e7290c0a`, marking `kKvIndexSelectCoop` positional also prevents QSA graph rebuilds (partially overlapping `perf/qsa-c1-small-ops` at `d2200`), while the `-183 us/tok` (`d8192`) and `-666 us/tok` (`d16384`) kernel reductions are additive.
+  Greedy token IDs over a >2051-token prompt (256 generated tokens) are 256/256 byte-identical between main and candidate.
+- **Left:** nothing for this change; it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below).
+- **Gotchas:** cooperative grid barriers require co-residency (`slices * rows <= resident(select_coop_per_cu_, kKvIndexSelectCoop)`); calls that do not fit fall back to `llmx_kv_index_select_wide` or `llmx_kv_index_select`.
+## Fused MoE step at odd per-card widths (2026-12-08, branch perf/tw4-moe-step on main 3e7290c0a; landed with land-20261208b by fast-forward)
+
+- **Goal:** Flash-Next at `--tensor-width 4` has 160-wide routed experts a card, 5 blocks of 32, and the fused MoE step (`llmx_moe_step_*`) refused every odd block count, so its decode ran the base's ops on four MI50s; take odd counts in the step with the base's bits.
+- **Done:** `fused_step` (backend_core.hpp) takes a routed width that is a whole number of 32-value blocks up to 640, and refuses an odd count only when the routed down is Q8_0, whose step rows take the half-block order where the base takes the quarter layout. The shared Q8_0 down of an odd count takes the quarter layout in `llmx_moe_step_down_*` through `q8_quarter_lane` (int16.gpu), which sums with the bits of `llmx_q8_0_rows8_1`. `backend-rocm step` adds the width 160 at Flash-Next's shape. docs/src/backends-gpu.md (moe_step) and docs/TESTS.md describe the rule and the check.
+- **Failing test first:** `backend-rocm step` (`moe_step_bits` at ff 160) fails on main 3e7290c0a with 9 checks, all launch expectations at 544 and 160 wide, and passes on the change.
+- **Gates (builds `0.2.1+g00dd692a86ed` for gfx906 from the head 00dd692a8, main code `0.2.1+gce0195780212`, which is main 3e7290c0a plus the test; the landed head differs from the gated one in this line only):** CTest on a CPU build 0 failures and the `docs` and `dead-code` components pass; `ctest-rocm` on four MI50s passes 108 of 108 tests, `backend-rocm` (319.68 s), `-sixteen`, `-queues` and `-scratch` among them, and its gate reports 2 faults, the `rocm-isa` skips of gfx942 and gfx1151, which this gfx906-only build does not hold; the step builds sit in the gfx906 int16dot module alone. Greedy ids and logits identical to main (`tools/landing_gate.py ids`, kinds logits and generate, `--dtype int8`): Flash-Next UD-Q4_K_XL on four MI50s at tensor width 4 with lookup rows on the device, and Qwen4-35B-A3B Q8_0 on two at tensor width 2. The numerics id differs from main's (`df1d396d433a1110` against `0fa85b83d5b0e12c`), as kernel text changed.
+- **Compiled code (gfx906, the only target of the step products, which sit in the int16dot module; main `0.2.1+gce0195780212` against `0.2.1+gef1826072c55`, the same build route):** only the 30 `llmx_moe_step_down_*` builds (every routed type, c1, c2, c4, k16 and q8_0) change; every up, route, `down1` and `down_q8_0_p16` build and the other 847 kernels of the module keep their instruction text, and a layout control with main's text matches main in every kernel; int16.hipfb is md5-identical and f32.hipfb has identical code. Each down build keeps its VGPRs (q5_1 58, q8_0 58, q4_k 71), gains one SGPR, has no vector or scalar spill and no private segment, keeps its LDS, and grows by 760 to 790 B (q5_1 10580 -> 11348 B), the largest, `q5_k16_c4`, at 13476 B under the prefetch cap of 28672. The diff is the inserted quarter branch, about 160 instructions; the routed hot loops have the same counts, except that q5_1's second routed loop copy gains one `s_nop` (265 -> 266). The step kernels after the downs move by up to 17 KB, and the Qwen4 Q8_0 prompt kernels do not move.
+- **Witness:** Flash-Next UD-Q4_K_XL, four MI50s, tensor width 4, int8: `llmx_moe_step_route`, `_up_q4_k_c2_w` and `_down_q5_1` launch on all four cards; a tg128 run launches 4155 kernels against main's 7547, and the busy time of `rocm:0` falls from 32.70 to 19.68 ms a token. Sums and the walk are unchanged.
+- **Timing, Flash-Next UD-Q4_K_XL, four MI50s (renderD132-135), tensor width 4, `--dtype int8`, lookup rows on the device, `bench` ubatch 320, 2 alternating rounds on a timing lane (tok/s):**
+
+  | Cell | main | change | layout control |
+  |---|---|---|---|
+  | pp2048 | 1308.71 / 1307.46 | 1308.35 / 1307.27 | 1308.28 / 1308.97 |
+  | tg128 | 79.63 / 79.43 | 85.13 / 85.09 (+7.0%) | 78.45 / 79.76 |
+
+  Serving (`serve` with the lookup and MTP drafters, a cold chat of 649 prompt and 272 generated tokens, then a cold tool request of 620 and 256, 2 rounds each, end to end including the prompt) reads 66.8 / 68.9 tok/s on main, 62.6 / 75.0 on the change and 64.6 / 61.9 on the control for the chat, and 54.9 / 69.3, 71.9 / 59.9 and 65.2 / 57.5 for the tool request; the drafted text varies between runs, the arms overlap, and the rate is not a decode measurement.
+  Qwen4-35B-A3B Q8_0 at tensor width 2, two MI50s (renderD128/129), int8, `bench` ubatch 512, 2 rounds in the order main, change, control, control, change, main, a width of an even block count, where the change adds no kernel:
+
+  | Cell | main | change | layout control |
+  |---|---|---|---|
+  | pp512 | 2414.58 / 2397.01 | 2407.45 / 2403.95 | 2409.34 / 2393.51 |
+  | pp2048 | 2347.41 / 2352.75 | 2063.58 (one slow slice, median slice 2351.15) / 2347.86 | 2348.98 / 2345.40 |
+  | tg128 after pp512 | 122.38 / 123.08 | 127.66 / 126.64 | 127.65 / 125.96 |
+
+  The earlier single cell's pp512 -0.8% (2419.69 against 2400.37) is not reproduced: the means of the two rounds are 2405.8, 2405.7 and 2401.4, level inside the control's 0.7% spread. The control reads the same tg128 as the change in those cells, 125.96 to 127.65 against main's 122.38 and 123.08, while main's tg128 after the pp2048 cell is 127.93, so that difference follows the run order and not the change.
+  Greedy ids (`generate -n 128 --temp 0`) are identical to main on Flash-Next at tensor width 4 and on Qwen4 Q8_0 at tensor width 2, both `--dtype int8`. Comparison columns (other runtimes, measured hardware limit) were not measured.
+- **Left:** it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below). The pushed sums at tensor width 4 (item 2 of the Flash-Next tw4 plan, a separate branch); a width of 160 with a Q8_0 routed down still runs the base's ops.
+- **Gotchas:** an odd block count a card needs the quarter layout in any Q8_0 row the step sums, and the routed Q8_0 down's half-block rows do not give it, so the step stays refused there; a new width goes into the `moe_step_bits` list, not into a second test.
+## File-backed lookup lock split and one-slice-ahead prompt read-ahead (2026-12-08, branch perf/lookup-row-readahead on main 3e7290c0a; landed with land-20261208b by fast-forward)
+
+- **Goal:** hide file-backed lookup table read latency on multi-slice cold prompts without stalling foreground decode/verify reads or reducing KV pool capacity (`--lookup-storage file`).
+- **Done:**
+  - `WeightRows` (`src/model/weight_rows.hpp`): split `Readers::m` into `store_m` (leaf lock for hot-row lookups/publishes only, never held across file I/O), `io_m` (reader threads/windows with foreground priority yield), and `prefetch_m` (single-slot cooperative background prefetch worker reading in `kPrefetchBatch = 64`-span batches and publishing each batch into the hot-row store immediately). Added `can_prefetch()`, `prefetch(ids, count)` and `cancel_prefetch()`.
+  - `Model::prefetch_lookups` / `cancel_lookup_prefetch` (`src/model/runtime.hpp`, `src/model/passes.hpp`): computes lookup row IDs for an upcoming prompt slice and dispatches advisory prefetch; wired into `Model::prefill` / `Model::run_chunks` and `Scheduler` (`src/server/scheduler.hpp`) at admission (when busy) and after `begin_pass` for the next unread prompt slice, with cancellation on `abort_all`.
+  - No edits to `src/model/place.hpp`; host memory and KV pool budget are unchanged.
+- **Unit checks:** `llmx-weight-rows-test` PASS (`23,540` checks, direct reads 128 KiB granule), including `prefetch_checks` (store warming served from memory after file rewrite, concurrent prefetch + 4 foreground `start()` readers, cancel/supersede, `hold(0)`/`hold_all()` drain, short-file error resilience); `dead-code` and `docs` PASS.
+- **Measurements** (Qwen3.8-Flash-Next UD-Q4_K_XL, 4x MI50, `tw2`, `--dtype int8 --lookup-storage file`, ABBA `M1/B1/B2/M2`; main `0.2.1+g3e7290c0ab6d` vs candidate `0.2.1+g5ec431541a4b`):
+  - `bench --p 4096 --n 16 --r 1` (3 slices): `pp4096` mean `2157.0 -> 2282.4 tok/s` (`+5.8%`; M `2031.3`/`2282.8`, B `2227.1`/`2337.6`), `tg16` `64.88 -> 72.30 tok/s` (`+11.4%`).
+  - `serve` with `--host-cache-bytes 12g --drafter lookup,MTP --draft-max 63`: `long-cold` (`5632` prompt tok, 3 slices, `md5` 4/4 identical) ABBA mean TTFT `5.300 -> 4.162 s` (`-21.5%`; matched cold-disk pair `M1 6.506 s` vs `B2 4.392 s`, `-32.5%`); `conc-long` (`4271` tok during active decode, `md5` 4/4 identical) TTFT `3.752 -> 3.514 s` (`-6.3%`); single-slice `chat-cold` (`591` tok, `md5` 4/4 identical) flat (`68.35 -> 67.81 tok/s`). KV pool (`786432`-`788224` tok) and hot-row store (`2430 MiB`) unchanged.
+  - `serve` unique-seed cold ~6.4k prompts (no drafter, `/v1/health` `lookup_wait_ms`): M `[1974, 371]` ms (mean `1172.5 ms`) -> B `[88, 325]` ms (mean `206.5 ms`, `-82.4%`); TTFT mean `5.237 -> 4.835 s` (`-7.7%`).
+  - Deterministic no-MTP `generate` (`1400` prompt tok, `64` gen tok): 64/64 greedy token IDs byte-identical between M and B.
+- **Left:** nothing for this change; it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below).
+- **Gotchas:** file storage remains bounded by the first slice's cold read and per-step decode reads on slow disks; single-slice cold prompts gain only during queue wait under load.
+## Contiguous stages for servers (2026-12-08, branch perf/contiguous-stages on main 3e7290c0a; landed with land-20261208b by fast-forward)
+
+- **Goal:** stage rounds (Stage rounds, 2026-11-16) were tuned on one request's prompt over a 4x1 layer split; a server keeps several passes in flight, which fill the stages themselves, and pays R times the crossings for nothing. Use each where it is stronger.
+- **Done:** `split_layers` (`src/model/layer_split.hpp`), the one owner of R, takes the rounds rule except for a split placed for a server of several requests at once (`requests`, from `PlacementRequest::decode_rows`, `--max-seqs` above 1); bench, generate, perplexity and `serve --max-seqs 1` keep the rule whatever `--passes` is, since a lone request's prompt loses 11 to 12% at one round. `PlacementRequest::rounds` still overrides both. `stage_rounds` in `tests/placement.cpp` holds a served pair, a pair of tensor groups and four devices of 4 `kRunLayers` layers each at one round for 16 requests and by the rule for one request or none, three or five passes or not.
+- **Evidence for the rule** (four MI50s, ROCm, `--dtype int8`, arms main 3e7290c0a `0.2.1+g3e7290c0ab6d` and c7d9a647 `0.2.1+gc7d9a6479b05`, which sets `kRunLayers` to 1 << 20 and so R = 1 everywhere; 2 alternating rounds through cardsched lane 0, host load 14 to 25; greedy ids identical in every cell; agg decode tok/s, `serve --max-seqs 8 --kv-tokens 20480`, 512-token prompts, 256 tokens):
+
+  | cell | main (R by rule) r1 / r2 | R = 1 r1 / r2 | change |
+  |---|---|---|---|
+  | Qwen4-35B-A3B Q4_K_M 2x2 serve c1 | 103.9 / 106.4 | 107.1 / 106.6 | +1.6% |
+  | Qwen4-35B-A3B Q4_K_M 2x2 serve c4 | 260.4 / 253.6 | 318.4 / 310.6 | +22% |
+  | Qwen4-35B-A3B Q4_K_M 2x2 serve c8 | 307.1 / 306.9 | 453.3 / 452.3 | +47% |
+  | Flash-Next UD-Q4_K_XL 2x2 host lookup serve c4 | 154.2 / 153.1 | 188.7 / 182.7 | +21% |
+  | Qwen3.8-27B Q8_0 4x1 serve c1 | 26.3 / 26.3 | 26.0 / 26.0 | -1% |
+  | Qwen3.8-27B Q8_0 4x1 serve c4 | 81.9 / 78.0 | 96.1 / 96.2 | +20% |
+  | Qwen3.8-27B Q8_0 2x2 serve c4 | 136.3 / 136.0 | 157.2 / 158.0 | +16% |
+  | Qwen3.8-27B Q8_0 4x1 bench pp2048 | 1327.3 / 1320.1 | 1170.7 / 1171.3 | -11.6% |
+  | Qwen3.8-27B Q8_0 4x1 bench tg128 | 27.02 / 27.02 | 26.30 / 26.46 | -2.4% |
+  | Qwen4-35B-A3B Q8_0 2x2 bench pp2048 | 4167.1 / 4472.9 | 3783.9 / 3783.5 | -12.4% |
+  | Qwen4-35B-A3B Q8_0 2x2 bench tg128 | 110.49 / 111.50 | 110.34 / 112.23 | +0.3% |
+
+  Server time to first token was faster or level at R = 1 in every model. One request's prompt keeps winning at R > 1 on single devices and on tensor groups alike, so single-request runs keep the rule.
+- **Gates** (head 4bbffc53c on main 3e7290c0a, Qwen4-35B-A3B Q8_0 2x2 at int8 and Qwen3.8-27B Q8_0 4x1, four MI50s, one round, host load 11 to 24; main `0.2.1+g3e7290c0ab6d`, branch `0.2.1+g4bbffc53cceb`): serve decode tok/s main / branch, Q8_0 2x2 c1 106.9 / 105.3 (-1.5%), c4 286.5 / 319.9 (+11.7%), c8 347.8 / 493.7 (+42%); 27B 4x1 c1 26.4 / 26.2 (-0.8%), c4 82.2 / 96.0 (+16.8%); 27B 4x1 bench pp2048 1329.0 / 1356.5 (+2.1%) and tg128 26.57 / 27.10 (+2.0%), both on the rounds rule's own path. Serve stages 10 and 16 on main, 2 and 4 on the branch. ids against main: 16 of 16 lines SAME over both cells (logits, per-token, generate, short prompts), `landing_gate.py --revision 4bbffc53cceb --main-revision 3e7290c0ab6d`. CTest: build C 95 of 95 passed (server-resume-device skipped), build R on four MI50s 108 of 108 passed (server-resume-device skipped). `docs` and `dead-code` pass. The stack lands by fast-forward.
+- **Gates for the max-seqs rule** (Qwen4-35B-A3B Q8_0 2x2 at int8, tensor width 2, four MI50s, host load 15 to 24, no monitor beyond the load average; main `0.2.1+g3e7290c0ab6d`, the earlier slots rule `0.2.1+g4bbffc53cceb`, this rule built at 6aad83090, which the landing head differs from in two comments and a docs heading): ids against main PASS through `tools/landing_gate.py` on cards 132 to 135, CTest C and CTest R (108 of 108, on cards 132 to 135) pass, `docs` and `dead-code` pass at the landing head, and the new test fails to build on the slots rule's signature. `serve --max-seqs 1` c1 p2048 time to first token, 2 prompts in each of 2 rotated rounds, mean ms: main 1040.7 (10 stages), slots rule 774.6 (2 stages), this rule 971.6 (10 stages, -6.6% against main, inside the round-to-round spread of 868 to 1185); default `--max-seqs` c4 p512 aggregate decode tok/s, 2 rounds: slots rule 279.6 / 286.9, this rule 279.8 / 283.1 (-0.6%), 2 stages and identical ids in both.
+- **Left:** nothing for this change; it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below).
+- **Gotchas:** the 27B 4x1 serve c1 cell is 1% slower at one round; a lone request on a server of `--max-seqs` above 1 does not get the rounds a bench run would, since the split is fixed at load for several; `serve --max-seqs 1` does.
+## Reply share on one pass in flight (2026-12-08, branch wip/serve-reply-share on main 3e7290c0a; landed with land-20261208b by fast-forward)
+
+- **Goal:** while a long prompt reads on one pass in flight (one device or one tensor group), replies beside it decoded at a fraction of their rate: the chunk filled almost the whole objective's gap, so three replies decoded at 51 tok/s together where they do 240 alone. Owner decision 2026-12-08: the replies keep half the priced time, as the 0.4 s later first token of the prompt is a smaller cost than 2.7x slower decoding beside it.
+- **Done:** `kReplyShare` (0.5) in `src/server/policy.hpp` with `share_holds` and `replies_alone`; `Scheduler::plan` on one pass in flight, where the share holds, plans the chunk within `kMaxStepGapMs` and sets `Plan::alone`, the replies-only passes after each chunk pass, and `form_round` forms them (`alone_left_`). Several passes in flight are unchanged. docs/SERVER.md (The service rule) and docs/src/server.md describe it.
+  `server-passes` checks `share_holds` and `replies_alone` at their edges; `server-passes-cpu` `reply_share` runs three replies on one CPU beside a 1500-token prompt with priced stages (12.6 ms the replies' pass, 23 ms and 0.47 ms a row a chunk).
+- **Failing test first:** `reply_share` fails on main 3e7290c0a, the replies 0.126 of the priced time with no pass of their own, and passes on the change, 0.451 with 50 of 58 passes theirs alone.
+- **Measured** (Qwen3.8-Flash-Next Q8_0, `serve` over a tensor group of two MI50s at int8, renderD134 and 135; three replies decoding when a 2048-token prompt arrives; 2 rotated rounds of 2 reps an arm; the wip build of the same rule as a flag, 0.2.1+g6da4a30f8560, against main 0.2.1+g3e7290c0ab6d; the host's load is not recorded beyond the per-card busy share):
+
+  | arm | ubatch | replies during the prompt, tok/s | reply gap p95 / max during, ms | prompt's first token, s | c1 / c4 tok/s |
+  |---|---|---|---|---|---|
+  | main | 2048 | 50.8 - 53.1 | 121 - 129 / 128 - 250 | 1.34 - 1.39 | 115.5 - 118.0 / 263.5 - 267.8 |
+  | share 0.25 | 2048 | 91.3 - 93.5 | 71 - 73 / 517 - 530 | 1.13 - 1.15 | 117.1 - 117.7 / 265.0 - 274.3 |
+  | share 0.5 | 2048 | 137.8 - 138.4 | 18 - 25 / 529 - 530 | 1.79 - 1.81 | 116.2 - 117.5 / 262.7 - 276.5 |
+  | main | 512 | 50.1 - 52.9 | 120 - 123 / 122 - 235 | 1.36 - 1.37 | 117.1 - 117.5 / 264.2 - 272.3 |
+  | share 0.25 | 512 | 81.7 - 85.0 | 222 - 223 / 229 - 230 | 1.21 - 1.23 | 117.5 - 118.1 / 263.1 - 265.1 |
+  | share 0.5 | 512 | 123.8 - 129.5 | 70 - 86 / 229 - 241 | 1.78 - 1.87 | 115.6 - 119.9 / 265.3 - 268.1 |
+  | main, 2x2 | 512 | 137.3 - 142.6 | 33 - 36 / 53 - 119 | 1.50 - 1.53 | 101.7 - 107.8 / 242.0 - 245.8 |
+  | share 0.5, 2x2 | 512 | 141.9 - 142.9 | 33 - 35 / 53 - 54 | 1.47 - 1.54 | 103.0 - 106.1 / 243.4 - 245.8 |
+
+  The ids of every cell's three reference prompts are identical (md5 17e28968). The 2x2 cells, two tensor groups of two at three passes in flight, are the control: the share does not bind there. c1 and c4 carry no prompt, so the share does not bind either.
+- **Gates:** gfx906 ROCm, Vulkan and CPU builds from detached worktrees of main 3e7290c0a (`0.2.1+g3e7290c0ab6d`) and this branch (`0.2.1+gb48dca2b8a91`, the tests and comments of the head differ from it by one comment of `tests/server_spec.cpp`). CTest on the CPU build 95 tests, 94 pass and `server-resume-device` skips (no card in the container); `server-passes-cpu` passes with "reply share: 0.451 of the priced time, 50 replies-only passes of 58", and the build without the change fails it at 0.126 (0 of 11). `server-spec` passes 3 of 3 on the branch and 3 of 3 on main; its `resumed_by_fork` case now sends the second request, a 48-token prompt, at the first's 400th sampled pass, which pauses it on a block boundary at its own growth step. The earlier shape (641 tokens at the 50th pass) failed on the branch, and fails on main at other submission points (b submitted at the 550th pass: paused at 851, 851 tokens recomputed), because a paused history that ends inside a 128-token block of the hybrid model has no host copy (`Cache::copy_length` needs a block-boundary checkpoint) and is recomputed; that limit is main's and is not changed here. A sweep of 36 shapes (second prompt 9 to 64 tokens, submission pass 30 to 800) gave identical outcomes on main and the branch in every case, passing from the 200th pass to the 600th for 16 to 64 tokens; 48 tokens at the 400th pass has 200 to 800 passes of margin on both sides. The share is out of this case's coverage now, which `server-passes` holds. Suite `docs` and `dead-code` PASS. Vulkan `server` component PASS on an MI50 (vulkan:0) and Qwen3-0.6B f32 and auto ids identical to main, both measured at 9dea7ff6, whose source differs from this head only in the test shape, the CHANGELOG and the docs. Timing, A cell 2 x 2 MI50 at `--ubatch 2048`, `--dtype int8`, main and branch interleaved twice in one card grant (renderD136 + D137, lane 2, host load 14 to 17 from other users, same sampler in every arm; ids md5 17e28968 in all four): c1 main 116.9 / 116.5 / 115.9 / 116.7 tok/s (mean 116.5), branch 118.0 / 117.4 / 118.0 / 120.0 (mean 118.4, +1.6%), so the -3.6% c1 reading of the earlier round does not reproduce; c4 main 270.5 mean (267.7 - 274.0), branch 265.4 mean (269.2 - 273.1 in three arms, 246.0 in one with a 104 ms gap maximum, -1.9% with it, +0.5% without); 3 decoders beside a 2048-token prompt: decode rate while it reads 51 -> 138 tok/s, arrival first token 1.29 -> 1.73 s, gap maximum in that window 232 -> 501 ms (the one stall per arrival noted under Left).
+- **Left:** it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below). (1) The single stall per arrival: at both shares a reply waits about 530 ms once while the prompt reads, against 130 to 250 ms on main, past `kMaxStepGapMs`; find which pass and stage and remove it. (2) The replay of `server-passes` (`--load`, `--replay`) does not model the share, so its one-pass figures are the gap rule's.
+- **Gotchas:** an unpriced slice gives `Plan::alone` 0, so the first chunks of a new class or band go as before; a share binds only where half the replies' rate meets `kReplyTokensPerSecond`, so on slow devices the gap rule still decides.
 
 ## Model bench's batched decode in the model's own context (2026-12-07, branch fix/fit-pass-scratch on main 84a262c69; landed with land-20261207c by fast-forward)
 
@@ -88,6 +302,32 @@
   - Main moved from 84a262c69 to fc1adf9a2 under the branch, a clean rebase; the delta changes decode and prompt kernels and placement, so the landing timing round against main runs at the head that lands. Placement at the rebased commits: the test commit fails `routed_cut_floor` (a routed pass of 768 rows was cut at 384 rows), the change passes 1297 checks.
 - **Gotchas:** removing the cut outright loses the dense wins (Qwen3.6-27B +11 to +41% at 512 rows, commit f6ff54c41). 384 is calibrated on two MI50s over ROCm for models of 192 routed values a hidden column; a model of other routed weights, other members or another backend may break even elsewhere, which the planned kernel-plan table would hold per shape. Inkling parts of 320 and 384 rows have no cut-against-whole cell on one build; against main they read 4.8% and 2.9% faster whole.
 - **Left:** nothing for this change; it landed with the landing stack land-20261208, whose gates are recorded there (Landing stack land-20261208, below).
+## Qwen4 prompt sparse attention runs a split in phases (2026-12-08, branch perf/qsa-prompt-tile on perf/qsa-indexer-tile 6f552805e, PR 887; landed with land-20261208b by fast-forward)
+
+- **Goal:** after the indexer tile (the block below), a Qwen4 prompt pass at depth spent most of its sparse-attention time in `llmx_sparse_attention_vec256_g4`, which walks a row's selected ids one at a time, each step waiting on its K row, a wave-wide maximum and its V row.
+- **Done:** a 256-wide grouped split of at most `kThreads` (256) ids takes `llmx_sparse_attention_vec256_g4_phased` (`kernels/f32.gpu`), a thread a slot: every slot's scores with each K row loaded one slot ahead, then each (head, slot) correction and weight from the maximum before it by a prefix scan, then the values with each V row loaded one slot ahead (`docs/src/backends-gpu.md`, Kernel notes).
+  Lanes hold their dims in bit-reversed order so the grouped build's xor 16 to 1 levels become one transposed tree adding the same values in the same order, its row levels through port.h's new `add_lane_xor`; a split of more ids keeps the grouped build, and decode keeps `llmx_sparse_attention_vec256`.
+  Compiled code, gfx906: 76 VGPRs, 64 SGPRs, no scratch, no spills, 16 `v_add_f32_dpp` and 8 `v_mov_b32_dpp`.
+- **Tests:** `backend-rocm`'s `sparse_grouped` (`tests/deepseek4_checks.hpp`, also run by `backend-cuda`) adds 256-wide heads at 256 and 257 ids a row at 256 ids a split and 257 at 257, with K and V rows holding NaN of either sign, infinities, -0 and denormals, and requires the phased name where a split holds at most 256 ids; it fails on PR 887, which has no phased build.
+- **Gates at this head** (PR 887 `0.2.1+g6f552805e2f0`, candidate `0.2.1+g773b538e6af3`, layout control `0.2.1+gbaa5152bd522` = PR 887 with an earlier build of the phased kernel compiled and never launched; gfx906 ROCm builds; the squashed head's code is 773b538e6's, only docs differ):
+  - Bits against PR 887's grouped build in a harness on layer-5 dumps of Qwen4-35B-A3B at depth 2k, 8k and 16k, ordinary inputs and NaN and infinity cases (references holding up to 2.09M NaN and 105k infinite outputs): no differing bit and no NaN sign difference in all runs. Kernel time there, one MI50: 5121 / 5248 / 5316 us against 12194 / 12436 / 12685 us.
+  - Greedy ids, two MI50s, tensor width 2, Q8_0, int8, `--ubatch 2048`, 64 tokens after a 22055-token prompt: PR 887, candidate and control identical, text and ids. `logits --last 128` on that prompt does not fit the two cards in any arm.
+  - Witness at `--depth 2048`: prompt passes of 512 and 2048 rows launch `llmx_sparse_attention_vec256_g4_phased` on both cards (25.4 and 80.8 ms); decode launches only `llmx_sparse_attention_vec256`.
+  - `sparse_grouped` passes on an MI50; ROCm CTest 106/107, the one failure `backend-rocm`'s `q4k_repack_in_place` (repack memory, untouched here), which passes alone on PR 887 and on the candidate; CPU CTest 94/94.
+- **Timing, two MI50s, tensor width 2, Qwen4-35B-A3B Q8_0, int8, `--lookup-storage device`** (`bench --p 2048 --n 32 --r 2 --ubatch 2048`, medians of 3 interleaved rounds, orders bac/acb/cba, host load 9 to 37, tok/s):
+
+  | depth | pp PR 887 | pp phased | change | pp control | tg32 PR 887 | tg32 phased | tg32 control |
+  |---|---|---|---|---|---|---|---|
+  | 0 | 3129.54 | 3126.89 | -0.1% | 3127.55 | 127.53 | 126.31 | 126.35 |
+  | 2048 | 2192.75 | 2592.54 | +18.2% | 2192.58 | 114.17 | 113.79 | 113.95 |
+  | 8192 | 2093.35 | 2470.44 | +18.0% | 2092.49 | 111.97 | 110.39 | 110.64 |
+  | 16384 | 2014.12 | 2364.41 | +17.4% | 2011.85 | 107.55 | 105.35 | 105.39 |
+
+  The control is within 0.1% of PR 887 in prompt, so the gains are outside the layout band.
+  Decode is 1 to 2% under PR 887 at 8k and 16k in the candidate and the control alike, and the decode kernels' gfx906 code (`llmx_sparse_attention_vec256`, `_vec_merge256` and every other sparse-attention kernel but the new one) is identical instruction for instruction and byte for byte to PR 887's, so the gap is code placement, not this change.
+- **Left:** it landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, below). No hosted runner has a device, so the MI50 runs above are the hand check.
+- **Gotchas:** the phased build holds a split's slots in one block of `kThreads`, so a split of 257 ids or more keeps the grouped build.
+
 ## Qwen4 indexer scores a prompt view in one tile launch (2026-12-07, branch perf/qsa-indexer-tile on main fc1adf9a2; landed with land-20261208 by fast-forward)
 
 - **Goal:** a Qwen4 prompt pass after a long context spent most of its depth cost in the sparse-attention indexer's scores, `llmx_kv_index_scores` launched once for every 16 rows past the edge where a row takes every group.
@@ -417,6 +657,39 @@
 - **Landed** with the stack whose gates the Q4_K one-column block records (below), by fast-forward onto main 1b89a616f.
 - **Left:** none; it lands by fast-forward. The speed coverage matrix's Q8_0 decode families are rerun at the next table regeneration. No hosted runner has a device, so the MI50 runs above are the hand check.
 - **Gotchas:** the f16 class takes other Q8_0 builds, so its rate does not move; a placement control matters on this kernel, since unrelated code changes moved `half8_1p` by up to 23% in profiles.
+
+## Landing stack land-20261208b (2026-12-09, 31 commits on main bbffe43e9, lands by fast-forward)
+
+**What lands.** In order: fix/server-toolcall-flake (a test's diagnostic) and fix/server-resume-victim-timing (a test's timing), one commit each. fix/logits-fit: Logits KV sized to the prompt (below). fix/cache-tail-copy: A paused request's own copy inside a block (below). fix/price-clamp-every-cell: Flash-Next serve price lockout (below). qwen4/mtp-update-r: Qwen4 MTP update (below). The Inkling-2-Mini ROCm ports inkport1/vision-tile64, inkport1/bf16-wide-tile, inkport1/tile64-rpg2 and inkport1/attn-parts (Inkling-2-Mini image input to the text model, below). perf/qsa-prompt-tile: Qwen4 prompt sparse attention runs a split in phases (below). perf/kv-index-select-coop: One-launch cooperative multi-block QSA top-k selection (below). perf/tw4-moe-step: Fused MoE step at odd per-card widths (below). perf/lookup-row-readahead: File-backed lookup lock split and one-slice-ahead prompt read-ahead (below). perf/contiguous-stages: Contiguous stages for servers (below). wip/serve-reply-share: Reply share on one pass in flight (below). perf/qsa-c1-small-ops: Qwen4 QSA single-row fusions and HIP graph caching (below). fix/684-numerics-relaxed: Gate BF16 wide stand-in tile behind `--numerics relaxed` (below), and a commit that names the flag's value `WHICH` in the help and `docs/USAGE.md`.
+Branches with a failing test land it first; this record is a thirty-second commit of Markdown only.
+
+**Hosted fix.** The stack's first hosted run timed out CTest `server-resume` on the 4-core Ubuntu runner, 150 s on main and past the 300 s limit here, with no error: fix/server-resume-victim-timing made every run together wait at each retirement, spinning on the scheduler's stats. The thirty-first commit, test and docs/TESTS.md only, keeps that wait for the victim still prefilling alone and polls every 200 us; on 4 CPUs the group takes 166.6 s against main's 164.7 s and the head's 177.2 s, and passes.
+This record also removes stale lines that the stack's cherry-picks left in this file (a second copy of the indexer-tile heading, a repeated Left and Gotchas of perf/contiguous-stages, and the Inkling ports' repeated entries).
+
+**Numerics.** The stack as first assembled flipped one greedy id of Qwen4-35B-A3B Q8_0 against main at a 17449-token prompt, because inkport1/bf16-wide-tile's `llmx_bf16_tile_wide` sums a BF16 prompt product in another order.
+fix/684-numerics-relaxed makes that tile an opt-in under `--numerics relaxed`; the default, `--numerics exact`, keeps main's sum order, and every greedy id below is identical to main.
+
+**Builds.** gfx906 ROCm, Vulkan and CPU builds of ede560a33 (`llmx 0.2.1+gede560a331d6`), main bbffe43e9 (`llmx 0.2.1+gbbffe43e965a`) and a layout control a7755bb46 (`llmx 0.2.1+ga7755bb460c5`, ede560a33 plus one unused function in `src/model/runtime.hpp`), made the same way by one script; a CPU build of de1de4fea (`llmx 0.2.1+gde1de4fea03c`).
+
+**Gates at ede560a33.** CTest ROCm 107/108 on an MI50: `rocm-isa` fails as on main, which asks gfx1151 for `llmx_q4_kt_tile8`, a kernel only wave64 targets build (PR 911). Vulkan 124/124 on an MI50, CPU 95/95.
+Suite on the CPU, on `rocm:0` and at tensor width 2 on two MI50s: every component passes but `cli`, which failed on the help placeholder `--numerics M`; `dead-code` and `docs` pass.
+Suite `server` on `rocm:0` passes.
+Greedy ids and logits identical to main: Qwen3-0.6B Q8_0 on the CPU and on `rocm:0` at f16 and int8, Qwen3-8B Q8_0 on `rocm:0` at f16 and int8, Qwen3.5-9B Q4_K_M on `rocm:0` at int8, Qwen4-35B-A3B Q4_K_M over two MI50s at tensor width 2 at int8 (2k and 17k prompts) and f16, Qwen3.6-35B-A3B Q4_K_M at int8, and Qwen4-35B-A3B Q8_0 at tensor width 2, int8 (logits, 2154- and 17449-token prompts).
+Radeon VII: carried from cb36edc27 and 6cf3a1f73, since the stack has no Vulkan or Windows device code after them.
+
+**Landing delta.** de1de4fea differs from ede560a33 in the `--numerics` help placeholder in `src/cli/main.cpp` and `docs/USAGE.md`; at de1de4fea CTest on the CPU and the suite's `cli`, `flags`, `docs` and `dead-code` pass. The device gates and timing carry, since the binaries differ in help text and revision string only.
+
+**Timing** (two MI50s, ROCm, tensor width 2, `--dtype int8`, Qwen4-35B-A3B Q8_0; `generate` after 269- and 2048-token prompts, 256 tokens; one round of main, head and control on the same timing lane; tok/s). Host load was 15 to 28.
+
+| prompt | pp main / head / control | pp head | tg main / head / control | tg head |
+|---|---|---|---|---|
+| 269 | 2150 / 2093 / 2038 | -2.7% | 131.45 / 140.59 / 140.13 | +7.0% |
+| 2048 | 3122 / 3183 / 3120 | +2.0% | 119.93 / 130.07 / 129.79 | +8.5% |
+
+The 269-token prompt reads -2.7% with the control at -5.2%, inside the layout band, and is recorded as level.
+
+**Inkling-2-Mini** (one MI50, ROCm, a synthetic 1920x1080 PNG of 1296 patches). `llmx-encode-image` encodes it in 1.83 s at the default numerics against main's 12.29 s (medians), from the attention tiles of the ports.
+`generate` with 1 and 4 images (medians of 3 walls): 17.80 and 28.31 s at the default, 18.45 and 25.80 s under `--numerics relaxed`, so an extra image costs about 3.5 s against 2.5 s, its text prompt read equal in both; relaxed saves about 1 s per 1080p image. Walls include load times, which varied.
 
 ## Landing stack land-20261208 (2026-12-08, 15 commits on main 3e7290c0a, lands by fast-forward)
 
@@ -2714,7 +2987,15 @@ The full server component on one Vulkan MI50 passed at 2c5984d4a with the publis
   The forget-term rewrite of `tanh_gate_mix` (2/(1+exp(2f)) for 1 - tanh(f)) was tried and dropped: upstream HF computes 1 - tanh(f) in float32 too, and it moved row 317 only from 21.1 to 20.3.
 - **A developer (2026-11-27, land/inkling6 8dcf6260):** the suite's `vision` component passes on the CPU, vulkan:0 and rocm:0; the 1080p image (1296 tokens) against HF float64 is 4.03e-6 on the CPU, 4.38e-6 on ROCm and 8.53e-6 on Vulkan (bound 9.37e-6, so Vulkan holds 9% headroom); the GGUF patch kernel equals the checkpoint's `patch_embedding.weight` bit for bit under HF's (y, x, c) reading, closing the y/x question.
   Encode time on one MI50, ROCm / Vulkan: 40 tokens 63 / 51 ms, 300 tokens 978 / 196 ms, 1296 tokens 12301 / 978 ms; ROCm's 1080p time is 88% `llmx_attention_chunk` (docs/DEVICE-TUNING.md, Vision encoder encode time).
-- **Left:** a ROCm (and CUDA) tile attention for 64-wide non-causal heads, with its test first; the Radeon VII check (Vulkan device code) and the landing gates at the head that lands.
+- **inkport13/tile64 (2026-12-04, on main 451750ca8):** ROCm and CUDA run non-causal 64-wide heads on `llmx_attention_tile64`, the tile under FULL with the 256-key fold; one MI50 at `--dtype auto` encodes 40, 300 and 1296 tokens in 50.6, 379.7 and 2105.3 ms against main's 62.4, 973.3 and 12247.9 ms (1.23x, 2.56x, 5.82x; main-against-main within 0.03% at 1080p), and 1080p against HF is 3.32e-6 (bound 9.37e-6).
+  The backend test of the test commit fails only its eight new tile64 checks and passes at the head; byte identity against main holds on Qwen3-0.6B f16 and int8 and on Inkling-2-Mini text at width 2, int8 and f16; every existing kernel of gfx906, gfx942 and gfx1151 has main's code (docs/DEVICE-TUNING.md, Vision encoder encode time).
+  A HALVES build for an f16 cache gave no gain at 1080p and was dropped; a wide bf16 staging and other layouts stay as follow-ups.
+- **INKVIS25 (2026-11-27, inkvis25/bf16-wide-tile on 3291c4ef):** BF16 prompt products on HIP take `f32_tile`'s BF16 build (`llmx_bf16_tile_wide`) from a prompt extent of `stand_in_rows_from`, chosen per prompt through the call's `RowRuns` so a prompt has its bits alone and batched, 32 on the MI50 HIP row; one MI50 encode (median of 8 timed encodes over 2 interleaved rounds, against the inkport13/tile64 head and its control) 40 tokens 50.6 to 25.3 ms, 300 tokens 375.5 to 185.3 ms, 1296 tokens 2107.6 to 1135.0 ms; Qwen3.5-0.8B BF16 safetensors (2 rounds, tok/s) pp8/16/24 unchanged (992/1298/1482 to 1000/1302/1478), pp32 1590 to 1857, pp64 1774 to 3124, pp512 1986 to 4499; 1080p 3.32e-6 of 9.37e-6; types, vision and suite vision pass on rocm:0; rest in docs/DEVICE-TUNING.md.
+- **INKVIS24 (2026-11-27, inkvis23/vision-tile64 on f75f111d):** ROCm and CUDA take `llmx_attention_tile64` for non-causal 64-wide views; 1080p encode on one MI50 12307 to 2123 ms, 300 tokens 978 to 384 ms, 40 tokens 62.8 to 51.3 ms; 1080p against HF float64 3.32e-6 of 9.37e-6; rest in docs/DEVICE-TUNING.md.
+- **INKVIS27 (2026-11-27, inkvis27/tile64-bounds on 5433398b):** `llmx_attention_tile64` declares its 256-thread block (`__launch_bounds__`), removing 8 spilled VGPRs; one MI50 encode (median of 3 interleaved rounds) 40 tokens 25.9 to 25.6 ms, 300 tokens 193.5 to 188.3 ms, 1296 tokens 1155 to 1099 ms; rows bit-identical, 1080p 3.32e-6 of 9.37e-6; rest in docs/DEVICE-TUNING.md.
+- **INKVIS28 (2026-11-27, inkvis27/kv-write-flat on 8a75a43e):** `llmx_kv_write` takes a thread an element instead of a block a (row, head); one MI50 encode against 5433398b (median of 3 interleaved rounds) 40 tokens 25.9 to 25.5 ms, 300 tokens 193.1 to 184.6 ms, 1296 tokens 1154.3 to 1081.2 ms; rows bit-identical, 1080p 3.32e-6 of 9.37e-6; rest in docs/DEVICE-TUNING.md.
+- **INKVIS30 (2026-11-28, inkvis30/tile64-rpg2 on 801aaf3c):** `llmx_attention_tile64` takes 64 rows a block, two a lane group, and the attention tiles exchange lanes through `lane_xor`; one MI50 encode (median of 3 interleaved rounds) 40 tokens 25.5 to 25.4 ms, 300 tokens 185.2 to 173.9 ms, 1296 tokens 1080.3 to 866.7 ms against Vulkan's 51.8 / 196.7 / 959.0; rows bit-identical, backend-rocm attention and vision pass; rest in docs/DEVICE-TUNING.md.
+- **Left:** the CUDA run of the tile64 checks on a rented card; next `tile_reduce` (about 11.8 ms at 1296). The ROCm ports inkport1/vision-tile64, inkport1/bf16-wide-tile, inkport1/tile64-rpg2 and inkport1/attn-parts landed with the landing stack land-20261208b, whose gates are recorded there (Landing stack land-20261208b, above).
 - **Gotchas:** a literal `<|unused_200054|>` in a text prompt embeds as the pad token, where HF's placeholder check raises; the CLI puts images before the text in one message, so text before an image is reached only through the server.
 
 ## Inkling-2-Mini image input (2026-11-23, branch feat/inkling-image on land113/stack-e9 7f6dcc9c)

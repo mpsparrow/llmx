@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -100,7 +101,7 @@ struct DeviceBudget {
     std::vector<char> serves;   // per device of the list, whether this one's crossings to it are ordered on the devices (Backend::handoff), with no host round trip
 };
 
-// The layers a stage round takes at least: where every crossing is served on the devices, a device running k layers takes them in max(1, k / kRunLayers) runs (split_layers, docs/MULTI-DEVICE.md).
+// The layers a stage round takes at least: where every crossing is served on the devices and no server serves several requests at once, a device running k layers takes them in max(1, k / kRunLayers) runs (split_layers, docs/MULTI-DEVICE.md).
 // The landing timing round set it, at four rounds a device of 16 layers (docs/STATUS.md, Stage rounds).
 inline constexpr int kRunLayers = 4;
 
@@ -248,7 +249,7 @@ inline void check_split(size_t devices, const std::vector<int>& shares) {
 // `shares`, when given, is each device's proportion of the layers in place of the balance, still checked against the budgets, and `logit_rows` the logits rows kept where the head runs, in place of one for each of a pass's `rows`.
 inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudget>& devices, size_t rows, const std::vector<int>& shares = {},
                                std::optional<size_t> host_free = std::nullopt, size_t slots = 1, std::optional<size_t> logit_rows = std::nullopt, size_t reply_rows = 0,
-                               size_t rounds = 0) {
+                               size_t rounds = 0, size_t requests = 0) {
     if (devices.empty()) throw std::runtime_error("split: no devices");
     // Every arena a device keeps at once: a pass's, the model's own context's and a server's replies' (Model::reserve_passes), each with its activations, lookup rows and host indices.
     const size_t arena_rows = backend::size_add(backend::size_add(rows, fp.context_rows), reply_rows);
@@ -403,6 +404,16 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
     };
     // What device d holds running layers [i, i + k), given whether it is the first and the last device that runs layers.
     auto need = [&](size_t d, size_t i, size_t k, bool first, bool last, const Host& h) {
+        // mi50-qwen4: LLMX_FIT_REPORT prints each priced fit's parts in MiB (stderr), to see where a device's memory goes beside the KV.
+        static const bool report = std::getenv("LLMX_FIT_REPORT") != nullptr;
+        if (report && !devices[d].host) {
+            const double M = 1048576.0;
+            const size_t pr = devices[d].priced ? devices[d].priced(pass_widths(fp, rows, logit_rows.value_or(rows), last)) : 0;
+            std::fprintf(stderr, "fit: dev %zu layers %zu+%zu rows %zu: weights %.0f lookup %.0f cache %.1f drafter_cache %.0f ends %.0f head_rows %.0f arena %.0f kept %.0f scratch %.0f host %.0f free %.0f\n",
+                         d, i, k, rows, (prefix[d][i + k] - prefix[d][i]) / M, (lookup_prefix[d][i + k] - lookup_prefix[d][i]) / M, (cached[d][i + k] - cached[d][i] + replicas(i, k)) / M,
+                         last ? fp.drafter_cache / M : 0.0, end_weights(d, first, last) / M, last ? head_rows(d) / M : 0.0, arena_bytes(fp, rows, reply_rows, devices[d].allocated) / M,
+                         devices[d].scratch / M, pr / M, d == h.carrier ? h.need / M : 0.0, devices[d].bytes ? *devices[d].bytes / M : -1.0);
+        }
         return backend::size_add(backend::size_add(backend::size_add(prefix[d][i + k] - prefix[d][i], lookup_prefix[d][i + k] - lookup_prefix[d][i]), cached[d][i + k] - cached[d][i] + replicas(i, k) + (last ? fp.drafter_cache : 0)),
                                  backend::size_add(backend::size_add(end_weights(d, first, last), last ? head_rows(d) : 0), overhead(d, h, first, last)));
     };
@@ -546,14 +557,14 @@ inline LayerSplit split_layers(const Footprint& fp, const std::vector<DeviceBudg
     out.embed_device = (int)used.front();
     out.output_device = (int)used.back();
     // Stage rounds (docs/MULTI-DEVICE.md, Placement and balance): R runs of layers a device, `rounds` where given and else the rule, at least a layer a run and fewer where a device or the host does not hold them.
-    // The rule takes rounds only where every crossing between the used devices is served on the devices, since a host round trip a crossing is what decode cannot pay; with one device there is nothing to take turns with.
+    // The rule takes rounds only where every crossing is served on the devices and no server serves several requests at once (`requests`, --max-seqs).
     int least = INT32_MAX;
     for (size_t d : used) least = std::min(least, count[d]);
     bool served = true;
     for (size_t a : used)
         for (size_t b : used)
             served = served && (a == b || (b < devices[a].serves.size() && devices[a].serves[b]));
-    size_t R = rounds ? rounds : served ? (size_t)std::max(1, least / kRunLayers) : 1;
+    size_t R = rounds ? rounds : served && requests < 2 ? (size_t)std::max(1, least / kRunLayers) : 1;
     R = used.size() > 1 ? std::min(R, (size_t)least) : 1;
     // What device d holds running `runs`, its parts written into `st`.
     const auto hold = [&](size_t d, const std::vector<std::pair<int, int>>& runs, const Host& h, LayerSplit::Stage& st) {

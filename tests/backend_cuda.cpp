@@ -370,7 +370,7 @@ void deepseek4(Backend& g) {
         require(ds4::check_sparse_shapes(p, {}, true) > 0, "deepseek4 sparse attention with SinkTerms against the CPU");
     });
     guarded("sparse_tile_pair", [&] { ds4::sparse_tile_pair(g, cuda_caps, cuda_take_launches, require); });
-    guarded("sparse_grouped", [&] { ds4::sparse_grouped(g, cuda_caps, cuda_take_launches, require); });
+    guarded("sparse_grouped", [&] { ds4::sparse_grouped(g, cuda_caps, cuda_profile, cuda_take_launches, require); });
     guarded("router", [&] { ds4::router(g, cuda_caps, cuda_take_launches, require); });
 }
 
@@ -1054,7 +1054,7 @@ int main(int argc, char** argv) {
     if (!only_types) qwen35(d, *g);
     if (!only_types) moe(d, *g, *cpu);
     if (!only_types) deepseek4(*g);
-    if (!only_types) guarded("attention tiles", [&] { attention_tiles::check(*g, cuda_take_launches, require, false); attention_tiles::check_long(*g, cuda_take_launches, require, false); attention_tiles::gated_layer_bits(*g, Dtype::f16, cuda_take_launches, require); dspine_checks::window(*g, *cpu, cuda_take_launches, require); });
+    if (!only_types) guarded("attention tiles", [&] { attention_tiles::check(*g, cuda_take_launches, require, false); attention_tiles::check_long(*g, cuda_take_launches, require, false); attention_tiles::check_full(*g, cuda_take_launches, require); attention_tiles::gated_layer_bits(*g, Dtype::f16, cuda_take_launches, require); dspine_checks::window(*g, *cpu, cuda_take_launches, require); });
     if (!only_types) guarded("dspine ops", [&] { dspine_checks::ops(*g, *cpu, require, {1, 4, 1}); dspine_checks::dflash2_ops(*g, *cpu, require, 0, 1); });
     if (!only_types) vision_ops(*g);
     if (!only_types) groups();

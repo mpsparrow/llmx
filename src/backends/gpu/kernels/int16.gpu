@@ -1355,15 +1355,14 @@ __device__ void f16_tile(const TileCall& c, const float* X) {
         }
 }
 
-// The prompt tile for F32 weights, f16_tile's 64 outputs by 64 rows with F32 inputs, each output an fma chain in k order over its part [kbeg, kend) of the blocks.
+// The prompt tile for F32 weights, or BF16 weights widened exactly as they are staged (BF16W), f16_tile's 64 outputs by 64 rows with F32 inputs, each output an fma chain in k order over its part [kbeg, kend) of the blocks.
 // Up to kTileProj projections of one X as q8_0_tile takes them, a split call writing partials for llmx_tile_reduce so a row's sums depend on nin and the split alone, and the MIX build summing projections 0 and 1 in one block.
 struct TileMix {
     const float* h;
     const float* m;
     unsigned long long h_stride, m_stride;
 };
-// mi50-qwen4: BF weights are BF16, widened to F32 as they are staged (llmx_bf16_wide_tile, the prompt rows of BF16 products on gfx906).
-template <bool MIX = false, bool BF = false>
+template <bool MIX = false, bool BF16W = false>
 __device__ void f32_tile(const TileCall& c, const float* X, TileMix mx = {}) {
     constexpr int OUTS = kTileOut, ROWS = kTileRows, K = 16;   // a stage's 16 values of every weight row and X row
     const unsigned pi = MIX ? 0 : tile_proj(c, blockIdx.x);
@@ -1375,8 +1374,9 @@ __device__ void f32_tile(const TileCall& c, const float* X, TileMix mx = {}) {
     const int t = threadIdx.x, tr = t / 16, tc = t % 16, r = t / 4, seg = t % 4;   // outputs tr * 4.., rows tc * 4..; weight row and X row r staged, values 4 * seg..
     const unsigned long long o0 = (unsigned long long)(blockIdx.x - c.start[pi]) * OUTS, b0 = (unsigned long long)blockIdx.y * ROWS;
     const bool wok = o0 + r < nout, xok = b0 + r < nrows;
-    const float* wrow = (const float*)c.w[pi] + (wok ? o0 + r : 0) * nin + seg * 4;
-    const unsigned short* brow = (const unsigned short*)c.w[pi] + (wok ? o0 + r : 0) * nin + seg * 4;
+    const unsigned long long wat = (wok ? o0 + r : 0) * nin + seg * 4;
+    const float* wrow = (const float*)c.w[pi] + wat;
+    const unsigned short* brow = (const unsigned short*)c.w[pi] + wat;
     const float* xrow = X + (xok ? b0 + r : 0) * nin + seg * 4;
     const float* grow = MIX ? (const float*)c.w[1] + (wok ? o0 + r : 0) * nin + seg * 4 : nullptr;
     float acc[4][4], acg[MIX ? 4 : 1][MIX ? 4 : 1];
@@ -1387,11 +1387,12 @@ __device__ void f32_tile(const TileCall& c, const float* X, TileMix mx = {}) {
             for (int j = 0; j < 4; ++j) acg[i][j] = 0.0f;
     float4 wv, xv, gv;
     const auto load = [&](unsigned long long k) {
-        if constexpr (BF) {
-            const uint2 b = *(const uint2*)(brow + k);
-            wv = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u), __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
-        } else
+        if constexpr (BF16W) {
+            const uint2 h = *(const uint2*)(brow + k);
+            wv = make_float4(__uint_as_float(h.x << 16), __uint_as_float(h.x & 0xffff0000u), __uint_as_float(h.y << 16), __uint_as_float(h.y & 0xffff0000u));
+        } else {
             wv = *(const float4*)(wrow + k);
+        }
         xv = *(const float4*)(xrow + k);
         if constexpr (MIX) gv = *(const float4*)(grow + k);
     };
@@ -4317,7 +4318,6 @@ LLMX_HALF(llmx_q8_0_half8_16_r4, 16, 4, 4)
 extern "C" __global__ void __launch_bounds__(kThreads) llmx_q8_0_tile16(LLMX_GRID_CONST TileCall c, const short* q, const float* dx) { q8_0_tile<short, 4>(c, q, dx); }
 extern "C" __global__ void __launch_bounds__(kThreads) llmx_f16_tile(LLMX_GRID_CONST TileCall c, const float* X) { f16_tile(c, X); }
 extern "C" __global__ void __launch_bounds__(kThreads) llmx_f32_tile(LLMX_GRID_CONST TileCall c, const float* X) { f32_tile(c, X); }
-extern "C" __global__ void __launch_bounds__(kThreads) llmx_bf16_wide_tile(LLMX_GRID_CONST TileCall c, const float* X) { f32_tile<false, true>(c, X); }
 extern "C" __global__ void __launch_bounds__(kThreads) llmx_f32_tile_mix(LLMX_GRID_CONST TileCall c, const float* X, TileMix mx) { f32_tile<true>(c, X, mx); }
 #if GPU_FLOAT_MMA
 extern "C" __global__ void __launch_bounds__(kThreads) llmx_bf16_tile(LLMX_GRID_CONST TileCall c, const float* X) { bf16_tile(c, X); }
@@ -6130,6 +6130,20 @@ __device__ inline float q8_half_row(const unsigned* w, const signed char* q, con
     return wave_sum(q8_half_lane(w, (const int4*)q, dx, sl >> 1, blocks, sl & 1) + 0.0f, 16);
 }
 
+// A 64-lane wave's lane of a Q8_0 row in the quarter layout, four lanes a block and lane + 64 the next part, which the wave's xor tree sums with llmx_q8_0_rows8_1's bits (q8_0_rows), the order the base takes at an odd block count.
+__device__ inline float q8_quarter_lane(const unsigned char* w, const signed char* q, const float* dx, unsigned blocks, unsigned lane) {
+    float acc = 0.0f;
+    for (unsigned u = lane; u < blocks * 4; u += 64) {
+        const unsigned k = u / 4, part = u % 4;
+        const unsigned char* block = w + (unsigned long long)k * kQ8;
+        const unsigned short* wp = (const unsigned short*)(block + 2 + part * 8);
+        const int2 x = *(const int2*)(q + k * 32 + part * 8);
+        const int isum = word_dot((int)wp[2] | (int)wp[3] << 16, x.y, word_dot((int)wp[0] | (int)wp[1] << 16, x.x, 0, (signed char)0), (signed char)0);
+        acc = fmaf(__half2float(__ushort_as_half(*(const unsigned short*)block)) * dx[k], (float)isum, acc);
+    }
+    return acc;
+}
+
 // Routed gate and up of one entry's 32 outputs a block, then silu(gate) * up and its block-int8 twin, as llmx_silu_mul_twin8 makes them.
 struct MfGateUp {
     RoutedCall rc;
@@ -6383,7 +6397,14 @@ __device__ inline void down(const MfDown& a, unsigned bx, unsigned by) {
         }
     } else {
         const unsigned sl = lane % 32, hw = threadIdx.x / 32, sb = (unsigned)(a.snin / 32);
-        if (sb <= 16) {
+        if (sb % 2) {
+            // An odd block count, whose base row takes the quarter layout: a wave a row.
+            for (unsigned rr = threadIdx.x / 64; rr < RB; rr += 4) {
+                const Row r = row_of(a.sc, o0 + rr, sb * kQ8);
+                const float v = wave_sum(q8_quarter_lane(r.w, sq, sdx, sb, lane));
+                if (lane == 0) shv[rr] = v;
+            }
+        } else if (sb <= 16) {
             for (unsigned rr = hw; rr < RB; rr += 8) {
                 const Row r = row_of(a.sc, o0 + rr, sb * kQ8);
                 const float s = q8_half_row((const unsigned*)r.w, sq, sdx, sb, sl);
@@ -6991,3 +7012,4 @@ LLMX_KROWS(llmx_q4_kt_rows8_4, rq::Q4_K, 4, signed char, 4, K4T8Lane)
 LLMX_KROWS(llmx_q4_kt_rows8_8, rq::Q4_K, 8, signed char, 4, K4T8Lane)
 LLMX_KROWS(llmx_q4_kt_rows8_16, rq::Q4_K, 16, signed char, 4, K4T8Lane)
 #endif
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_bf16_tile_wide(LLMX_GRID_CONST TileCall c, const float* X) { f32_tile<false, true>(c, X); }
