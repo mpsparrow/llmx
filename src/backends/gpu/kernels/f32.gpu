@@ -9139,6 +9139,11 @@ struct DeltaStepArgs {
 
 // A block a (view, V head j), each of its 32 lane groups four adjacent V columns and each of a group's eight lanes 16 K rows, so a block holds the whole head at kd, vd <= 128.
 // It runs alpha and beta in the base product's order (DeltaStepArgs form), then the conv, delta rule and gated norm of the three chain ops, each output their bits, for at most 8 rows a view.
+#ifndef LLMX_DELTA_NORM_ROWS_OFF
+constexpr bool delta_norm_rows_off = false;
+#else
+constexpr bool delta_norm_rows_off = true;
+#endif
 extern "C" __global__ void __launch_bounds__(kThreads, 1) llmx_delta_step(DeltaStepArgs A) {
     constexpr unsigned kTb = 4, kRows = 16, kMaxQ = 8, P = 4, W = 128;
     const unsigned kd = A.kd, vd = A.vd;
@@ -9307,11 +9312,36 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) llmx_delta_step(DeltaS
             if (col && part + 8u * ii < kd) st[dst + k + (unsigned long long)(part + 8u * ii) * vd] = s[k][ii];
 #endif
     // The gated norm of head j's rows from shared memory, as llmx_gated_rms_norm with its gate, and their twin.
+    // mi50-qwen4: every row's sum of squares at once, wave w taking rows w, w + 4 in block_tree's order (lanes 64..255 hold +0, as
+    // block_sum's threads past vd do), so each row keeps block_sum's bits with two barriers for all the rows instead of three a row.
+    // osh is the rows' input; past vd its columns are never written, so they are read as 0 here as block_sum's callers gave.
+    __shared__ float rrs[kMaxQ];
+    if (!delta_norm_rows_off) {
+        const unsigned wv = lid / kWave, ln = lid % kWave;
+        for (unsigned b = wv; b < nq; b += kThreads / kWave) {
+            constexpr int M = kThreads / GPU_WAVE;
+            float u[M];
+#pragma unroll
+            for (int k = 0; k < M; ++k) {
+                const unsigned i = ln + GPU_WAVE * k;
+                const float xv = i < vd ? osh[b][i] : 0.0f;
+                u[k] = i < vd ? fmaf(xv, xv, 0.0f) : 0.0f;
+            }
+#pragma unroll
+            for (int h = M / 2; h > 0; h >>= 1)
+#pragma unroll
+                for (int k = 0; k < h; ++k) u[k] = u[k] + u[k + h];
+            float a = u[0];
+            for (int h = GPU_WAVE / 2; h > 0; h >>= 1) a += shuffle_down(a, h);
+            if (ln == 0) rrs[b] = a;
+        }
+        __syncthreads();
+    }
     for (unsigned b = 0; b < nq; ++b) {
         const unsigned long long o = ((unsigned long long)(row0 + b) * v_heads + j) * vd;
         const float xv = lid < vd ? osh[b][lid] : 0.0f;
         const float sq = lid < vd ? fmaf(xv, xv, 0.0f) : 0.0f;
-        const float rr = 1.0f / sqrtf(block_sum<kThreads>(sq, red) / (float)vd + A.neps);
+        const float rr = 1.0f / sqrtf((delta_norm_rows_off ? block_sum<kThreads>(sq, red) : rrs[b]) / (float)vd + A.neps);
         if (lid < vd) {
             const float zz = A.z[o + lid], gg = A.sig ? 1.0f / (1.0f + expf(-zz)) : zz / (1.0f + expf(-zz));
             const float val = xv * (rr * nw) * gg;
