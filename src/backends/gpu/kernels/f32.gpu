@@ -4743,12 +4743,25 @@ __device__ void gated_delta_rule(float* o, const float* u, const float* alpha, c
     const unsigned row0 = tab[1 + 5 * v], nq = tab[2 + 5 * v];
     const bool fresh = tab[3 + 5 * v] == 0u;
     const unsigned long long matrix = (unsigned long long)j * k_dim * v_dim + c;
-    const unsigned long long src = tab[4 + 5 * v] * slot + matrix, dst = tab[5 + 5 * v] * slot + matrix;
     float s[kRows];
+    if (col && !fresh) {
+        const unsigned long long stride = 8ull * v_dim;
+        const float* sp = st + tab[4 + 5 * v] * slot + matrix + (unsigned long long)part * v_dim;
+#pragma unroll
+        for (unsigned ii = 0; ii < kRows; ++ii) {
+            s[ii] = part + 8u * ii < k_dim ? *sp : 0.0f;
+            sp += stride;
+        }
+    } else {
+#pragma unroll
+        for (unsigned ii = 0; ii < kRows; ++ii) s[ii] = 0.0f;
+    }
     const unsigned g = lid >> 3u, tok = g >> 1u;
     const bool is_k = (g & 1u) != 0u;
     float m = 0.0f;
     bool have_m = false;
+    const unsigned long long o_stride = (unsigned long long)v_heads * v_dim;
+    float* op_ptr = o + ((unsigned long long)row0 * v_heads + j) * v_dim + c;
     for (unsigned t0 = 0; t0 < nq; t0 += kTb) {
         const unsigned n = nq - t0 < kTb ? nq - t0 : kTb;
         // Every global read of the stage is issued before any is used, so the stage waits on memory once.
@@ -4795,13 +4808,6 @@ __device__ void gated_delta_rule(float* o, const float* u, const float* alpha, c
         for (unsigned q = 0; q < kVs; ++q)
             if (((lid + 256u * q) >> 5u) < n) vs[(lid + 256u * q) >> 5u][lid & 31u] = vx[q];
         __syncthreads();
-        if (t0 == 0) {
-#pragma unroll
-            for (unsigned ii = 0; ii < kRows; ++ii) {
-                const unsigned i = part + 8u * ii;
-                s[ii] = col && i < k_dim && !fresh ? st[src + (unsigned long long)i * v_dim] : 0.0f;
-            }
-        }
         if (col) {
             // A token's k row stays in registers from the sum of m before it to its update, read from LDS once (docs/src/backends-gpu.md).
             float kc[kRows];
@@ -4818,7 +4824,6 @@ __device__ void gated_delta_rule(float* o, const float* u, const float* alpha, c
                 have_m = true;
             }
             for (unsigned t = 0; t < n; ++t) {
-                const unsigned long long r = row0 + t0 + t;
                 const float d = betas[t] * (vs[t][lid >> 3u] + -m);
                 float op = 0.0f;
 #pragma unroll
@@ -4826,6 +4831,7 @@ __device__ void gated_delta_rule(float* o, const float* u, const float* alpha, c
                     s[ii] = fmaf(kc[ii], d, s[ii]);
                     op = fmaf(s[ii], qn[t][part + 8u * ii], op);
                 }
+                schedule_barrier();
                 float np = 0.0f;
                 const bool next = t + 1u < n;
                 if (next) {
@@ -4837,19 +4843,29 @@ __device__ void gated_delta_rule(float* o, const float* u, const float* alpha, c
                         np = fmaf(s[ii], kc[ii], np);
                     }
                 }
-                const float res = lanes8(op);
-                if (next) m = lanes8(np);
-                if (part == 0u) o[r * v_heads * v_dim + j * v_dim + c] = res;
+                float res;
+                if (next) {
+                    const float oa = op + group_xor<8>(op, 1), na = np + group_xor<8>(np, 1);
+                    const float ob = oa + group_xor<8>(oa, 2), nb = na + group_xor<8>(na, 2);
+                    res = ob + group_xor<8>(ob, 4);
+                    m = nb + group_xor<8>(nb, 4);
+                } else {
+                    res = lanes8(op);
+                }
+                if (part == 0u) *op_ptr = res;
+                op_ptr += o_stride;
             }
             have_m = false;
         }
         __syncthreads();
     }
     if (col) {
+        const unsigned long long stride = 8ull * v_dim;
+        float* dp = st + tab[5 + 5 * v] * slot + matrix + (unsigned long long)part * v_dim;
 #pragma unroll
         for (unsigned ii = 0; ii < kRows; ++ii) {
-            const unsigned i = part + 8u * ii;
-            if (i < k_dim) st[dst + (unsigned long long)i * v_dim] = s[ii];
+            if (part + 8u * ii < k_dim) *dp = s[ii];
+            dp += stride;
         }
     }
 }
@@ -6773,6 +6789,64 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_p(co
 }
 #endif
 
+// The scores of a tile of 32 rows by 32 groups a block for dim up to 128, in the row kernel's bits: each head's dot as 32 chains (slot l over l + 32c) then lane 0's butterfly, done as a pairwise sum in bit-reversed slot order.
+// Shared memory holds each group's and row's 32 slots as runs of 4 floats, zero past dim, so a missing product adds +0 and a chain keeps its bits; a thread keeps 4 rows of one group.
+extern "C" __global__ void __launch_bounds__(kThreads) llmx_kv_index_scores_tile(const float* q, const float* aux, float* scores, const int* blocks, unsigned hist, unsigned stride,
+                                                                                    unsigned heads, unsigned dim, unsigned compression, unsigned bt, unsigned long long block_floats,
+                                                                                    unsigned rows_floats, float scale, unsigned skip, unsigned nrows) {
+    constexpr unsigned C = 4u, TG = 32u, TR = 32u;
+    __shared__ float ks[TG * 32u * C], qs[TR * 32u * C];
+    const unsigned tid = threadIdx.x, gl = tid & 31u, slot = tid >> 5, g0 = blockIdx.x * TG, r0 = blockIdx.y * TR, rn = nrows - r0 < TR ? nrows - r0 : TR;
+    const unsigned last = hist + r0 + rn, live = last > skip ? (last - skip) / compression : 0u;
+    if (g0 >= live) return;
+    for (unsigned i = tid; i < TG * 32u * C; i += kThreads) {
+        const unsigned gg = i / (32u * C), j = i % (32u * C), g = g0 + gg;
+        float v = 0.0f;
+        if (g < live && j < dim) {
+            const unsigned t0 = (skip + g * compression + compression - 1u) / compression * compression;
+            v = aux[(unsigned long long)blocks[t0 / bt] * block_floats + rows_floats + (unsigned long long)((t0 % bt) / compression) * dim + j];
+        }
+        ks[(gg * 32u + ((j & 31u) ^ (gg & 7u))) * C + (j >> 5)] = v;
+    }
+    float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned h = 0; h < heads; ++h) {
+        __syncthreads();
+        for (unsigned i = tid; i < TR * 32u * C; i += kThreads) {
+            const unsigned rr = i / (32u * C), j = i % (32u * C);
+            qs[(rr * 32u + (j & 31u)) * C + (j >> 5)] = rr < rn && j < dim ? q[((unsigned long long)(r0 + rr) * heads + h) * dim + j] : 0.0f;
+        }
+        __syncthreads();
+        float stack[4][5];
+#pragma unroll
+        for (unsigned i = 0; i < 32u; ++i) {
+            const unsigned l = __brev(i) >> 27;
+            const float4 kv = *(const float4*)(ks + (gl * 32u + (l ^ (gl & 7u))) * C);
+#pragma unroll
+            for (unsigned k = 0; k < 4u; ++k) {
+                const float4 a = *(const float4*)(qs + ((slot + 8u * k) * 32u + l) * C);
+                float p = fmaf(a.x, kv.x, 0.0f);
+                p = fmaf(a.y, kv.y, p);
+                p = fmaf(a.z, kv.z, p);
+                p = fmaf(a.w, kv.w, p);
+                // Lane 0 adds its own partial before the one 2^j lanes up, so the earlier entry is the left operand.
+#pragma unroll
+                for (unsigned j = 0; j < 5u; ++j) {
+                    if (!((i >> j) & 1u)) break;
+                    p = add_ordered(stack[k][j], p);
+                }
+                const unsigned lvl = __builtin_ctz(~i);
+                if (lvl < 5u) stack[k][lvl] = p;
+                else score[k] = add_ordered(score[k], p < 0.0f ? 0.0f : p);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned k = 0; k < 4u; ++k) {
+        const unsigned rr = slot + 8u * k, g = g0 + gl, visible = hist + r0 + rr + 1u;
+        if (rr < rn && visible > skip && g < (visible - skip) / compression) scores[(unsigned long long)(r0 + rr) * stride + g] = score[k] * scale;
+    }
+}
+
 // The inclusive prefix sums of each thread's two counts over the block, Hillis and Steele's steps.
 __device__ void scan2(unsigned& a, unsigned& b, unsigned* sa, unsigned* sb) {
     sa[threadIdx.x] = a;
@@ -7176,18 +7250,23 @@ static_assert(offsetof(MfRoute, gw) == 40 && offsetof(MfRoute, wide) == 108 && o
               "host packs MfRoute by these offsets");
 
 // Blocks 0 to nout / 4 - 1 four router rows each, the next the row gate; the first blocks also the twin of h, 8 twin blocks each; the last router block out routes.
-// RW and GW are the router's and the row gate's exact decoders, a build each pair, so a build holds the registers of its own decoders alone (docs/DEVICE-TUNING.md).
-template <class RW, class GW, class Prefetch>
+// RW and GW are the router's and the row gate's exact decoders, a build each pair; J above 0 builds one row of 64 J experts with no row loops (docs/src/backends-gpu.md, moe_step).
+template <class RW, class GW, unsigned J, class Prefetch>
 __device__ inline void step_route(const MfRoute& a, Prefetch prefetch) {
     // The expert products before the route leave its code in neither cache, so each thread first loads one 64 B line of it into L2 (docs/src/backends-gpu.md, delta_step).
     const unsigned pf = prefetch(blockIdx.x + gridDim.x * threadIdx.x);
     __shared__ unsigned last;
-    const unsigned b = blockIdx.x, w = threadIdx.x / 64, rb = (unsigned)(a.nout / 4);
+    const unsigned b = blockIdx.x, w = threadIdx.x / 64, rb = J ? 16 * J : (unsigned)(a.nout / 4);
     // Each row of h on its own, in the one-row step's order, so a row keeps its bits at any row count.
-    for (unsigned r = 0; r < a.rows; ++r)
-        if (b < rb) exact_row<RW>(a.w, a.x + r * a.nin, a.scores + r * a.nout, a.nin, 4ull * b + w, 0);
-    if (b >= rb)
-        for (unsigned r = w; r < a.rows; r += 4) exact_row<GW>(a.gw, a.x + r * a.nin, a.rg + r, a.nin, 0, 0);
+    if constexpr (J > 0) {
+        if (b < rb) exact_row<RW>(a.w, a.x, a.scores, a.nin, 4ull * b + w, 0);
+        else if (w == 0) exact_row<GW>(a.gw, a.x, a.rg, a.nin, 0, 0);
+    } else {
+        for (unsigned r = 0; r < a.rows; ++r)
+            if (b < rb) exact_row<RW>(a.w, a.x + r * a.nin, a.scores + r * a.nout, a.nin, 4ull * b + w, 0);
+        if (b >= rb)
+            for (unsigned r = w; r < a.rows; r += 4) exact_row<GW>(a.gw, a.x + r * a.nin, a.rg + r, a.nin, 0, 0);
+    }
     for (unsigned long long tb = (unsigned long long)b * 8 + threadIdx.x / 32; tb < a.hblocks; tb += (unsigned long long)gridDim.x * 8) {
         const int lane = threadIdx.x % 32;
         const float v = a.x[tb * 32 + lane];
@@ -7205,19 +7284,23 @@ __device__ inline void step_route(const MfRoute& a, Prefetch prefetch) {
     __threadfence();
     if (threadIdx.x == 0) *a.counter = 0;
     static_assert(kStepExperts == 8 * 64, "mf_route's builds below take 1 to 8 keys a lane");
-    for (unsigned r = w; r < a.rows; r += 4) {
-        const float* s = a.scores + r * a.nout;
-        unsigned* ids = a.ids + r * a.k;
-        float* wt = a.weights + r * a.k;
-        switch (a.n_expert / 64) {
-        case 1: mf_route<1>(s, ids, wt, a.k, a.normalize); break;
-        case 2: mf_route<2>(s, ids, wt, a.k, a.normalize); break;
-        case 3: mf_route<3>(s, ids, wt, a.k, a.normalize); break;
-        case 4: mf_route<4>(s, ids, wt, a.k, a.normalize); break;
-        case 5: mf_route<5>(s, ids, wt, a.k, a.normalize); break;
-        case 6: mf_route<6>(s, ids, wt, a.k, a.normalize); break;
-        case 7: mf_route<7>(s, ids, wt, a.k, a.normalize); break;
-        default: mf_route<8>(s, ids, wt, a.k, a.normalize); break;
+    if constexpr (J > 0) {
+        if (w == 0) mf_route<J>(a.scores, a.ids, a.weights, a.k, a.normalize);
+    } else {
+        for (unsigned r = w; r < a.rows; r += 4) {
+            const float* s = a.scores + r * a.nout;
+            unsigned* ids = a.ids + r * a.k;
+            float* wt = a.weights + r * a.k;
+            switch (a.n_expert / 64) {
+            case 1: mf_route<1>(s, ids, wt, a.k, a.normalize); break;
+            case 2: mf_route<2>(s, ids, wt, a.k, a.normalize); break;
+            case 3: mf_route<3>(s, ids, wt, a.k, a.normalize); break;
+            case 4: mf_route<4>(s, ids, wt, a.k, a.normalize); break;
+            case 5: mf_route<5>(s, ids, wt, a.k, a.normalize); break;
+            case 6: mf_route<6>(s, ids, wt, a.k, a.normalize); break;
+            case 7: mf_route<7>(s, ids, wt, a.k, a.normalize); break;
+            default: mf_route<8>(s, ids, wt, a.k, a.normalize); break;
+            }
         }
     }
 }
@@ -7227,7 +7310,7 @@ __device__ inline void step_route(const MfRoute& a, Prefetch prefetch) {
 // The fused step's route, a build for each pair of the router's and the row gate's float types, in the order of backend_core.hpp's TypeKernels::step_route (moe_step).
 #define LLMX_MOE_STEP_ROUTE(name, RW, GW)                                                                                                \
     extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_route##name(MfRoute a) {                                             \
-        step_route<RW, GW>(a, [](unsigned line) { return GPU_CODE_PREFETCH_TO(llmx_moe_step_route##name##_stop, line, 448u); });        \
+        step_route<RW, GW, 0>(a, [](unsigned line) { return GPU_CODE_PREFETCH_TO(llmx_moe_step_route##name##_stop, line, 448u); });        \
     }                                                                                                                                    \
     GPU_CODE_STOP(llmx_moe_step_route##name##_stop)
 LLMX_MOE_STEP_ROUTE(, ExactF32, ExactF32)
@@ -7239,6 +7322,11 @@ LLMX_MOE_STEP_ROUTE(_f16_bf16, ExactDecoded<rq::F16>, ExactDecoded<rq::BF16>)
 LLMX_MOE_STEP_ROUTE(_bf16_f32, ExactDecoded<rq::BF16>, ExactF32)
 LLMX_MOE_STEP_ROUTE(_bf16_f16, ExactDecoded<rq::BF16>, ExactDecoded<rq::F16>)
 LLMX_MOE_STEP_ROUTE(_bf16_bf16, ExactDecoded<rq::BF16>, ExactDecoded<rq::BF16>)
+// One row of 256 experts of the F32 pair, a decode step of Qwen4-35B-A3B's routed layers (backend_core.hpp moe_step).
+extern "C" __global__ void __launch_bounds__(256) llmx_moe_step_route_j4(MfRoute a) {
+    step_route<ExactF32, ExactF32, 4>(a, [](unsigned line) { return GPU_CODE_PREFETCH_TO(llmx_moe_step_route_j4_stop, line, 448u); });
+}
+GPU_CODE_STOP(llmx_moe_step_route_j4_stop)
 
 // DeepSeek-V4.1's layer ops (docs/DEEPSEEK4.md, section 4.2) as first forms, in the CPU backend's order where one value is formed, so a value without an exponential is the CPU's bits.
 

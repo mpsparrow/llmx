@@ -15,8 +15,8 @@ TILE_KERNELS = ["llmx_q4_k_tile8", "llmx_q4_kt_tile8", "llmx_q4_k_routed_tile8"]
 TILE_BUNDLES = ["int16.hipfb", "int16dot.hipfb"]
 # Those bounded by a stop function after the kernel, whose prefetch ends at the symbol end exactly.
 STOPPED = ["llmx_conv_ring_mix4", "llmx_conv_ring_sum", "llmx_query_mix4"] + TILE_KERNELS
-# The fused hyper-connection mixes, built in the int16 modules, read their code to a stop function too and hold no scratch.
-MIXES, MIX_BUNDLES = ["llmx_hc_mix_q8", "llmx_hc_join_q8"], ["int16.hipfb", "int16dot.hipfb"]
+# The fused hyper-connection mixes of one and of 2 to 8 columns, built in the int16 modules, read their code to a stop function too and hold no scratch.
+MIXES, MIX_BUNDLES = ["llmx_hc_mix_q8", "llmx_hc_join_q8", "llmx_hc_mix_q8c"], ["int16.hipfb", "int16dot.hipfb"]
 # The joining mix keeps its spilled scalar registers in vector lanes, so it is held to no scratch and no vector spill alone.
 LANE_SPILLS = ["llmx_hc_join_q8"]
 # The 64-lane targets, the only ones its body is built for.
@@ -30,7 +30,7 @@ QUAD_DENSE, QUAD_DENSE_TARGET = ["llmx_q8_0_tile8", "llmx_q8_0_tile16", "llmx_q4
 # The global stores of 16 bytes and of 4 as gfx9 and gfx11 spell them.
 QUAD_WIDE, QUAD_SCALAR = ("global_store_dwordx4 ", "global_store_b128 "), ("global_store_dword ", "global_store_b32 ")
 # The fused MoE step's route builds, and its expert product builds in the int16 modules, read their code to a stop function after each build.
-STEP_ROUTES = ["llmx_moe_step_route" + s for s in ["", "_f16_f32", "_f32_f16", "_bf16_f32", "_f32_bf16", "_f16_f16", "_bf16_f16", "_f16_bf16", "_bf16_bf16"]]
+STEP_ROUTES = ["llmx_moe_step_route" + s for s in ["", "_j4", "_f16_f32", "_f32_f16", "_bf16_f32", "_f32_bf16", "_f16_f16", "_bf16_f16", "_f16_bf16", "_bf16_bf16"]]
 KERNELS += STEP_ROUTES
 STOPPED += STEP_ROUTES
 STEP = re.compile(r"^llmx_moe_step_(up|down)_\w*(?<!_stop)$")
@@ -44,7 +44,7 @@ END_SLACK = 64
 SHARES = "llmx_group_shares"
 FLUSHES = 2
 # The kernel that holds its whole state in registers, on the read targets that build it.
-HELD = ["llmx_attention_tile256_h"]
+HELD = ["llmx_attention_tile256_h", "llmx_gated_delta_rule", "llmx_gated_delta_rule_short"]
 HELD_TARGETS = ["gfx906", "gfx942"]
 # The shared gated attention row, whose scalar q reads and counter rest on its waits.
 SHARED = "llmx_attention_gated_shared256"
