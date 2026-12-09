@@ -6136,89 +6136,15 @@ __device__ inline void shared_gate_up(const MfShared& a, unsigned slice, unsigne
 
 // The widest h gate_up stages in shared memory (backend_core.hpp kStepIn).
 constexpr unsigned kStepIn = 2560;
-// mi50-qwen4: the entries of one expert a gate_up block takes at most (an MTP verify's rows often route to the same expert).
-constexpr unsigned kShareM = 4;
-
-// mi50-qwen4: lane_row for up to kShareM twins at once: each unit's weights are loaded once and each twin's chains run exactly as
-// lane_row's (the same chain, the same order, the same fold), so every twin's sum has lane_row's bits; twin m is lq + m * qs, ld + m * ds.
-template <typename KT, int CN, typename QT = signed char, typename L = typename KRaw<KT>::Lane>
-__device__ inline void lane_row_m(const unsigned char* w, unsigned units, unsigned cl, unsigned p, const int4* lq, unsigned qs, const float* ld, unsigned ds,
-                                  unsigned nm, float (&out)[kShareM]) {
-    constexpr int TL = 16, CH = LaneChains<L>::n, M = int(kShareM);
-    const unsigned stride = CN > 1 ? 16u : cl < unsigned(TL) ? cl : unsigned(TL), t = p % L::lanes;
-    float acc[M][CN], acc2[M][CN];
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int f = 0; f < CN; ++f) acc[m][f] = 0.0f, acc2[m][f] = 0.0f;
-    {
-        const unsigned trips = (units + stride - 1) >> __builtin_ctz(stride), last = units - 1;
-        const bool lane_on = p < stride;
-        L b[2];
-        b[0].load(w + (p < units ? p : last) / L::lanes * KT::bytes, t);
-        if (trips == 1) {
-#pragma unroll
-            for (int m = 0; m < M; ++m) {
-                if (m >= int(nm)) break;
-                float a = 0.0f, a2 = 0.0f;
-                lane_unit<KT, QT>(b[0], p < units ? p : last, t, lq + m * qs, ld + m * ds, a, a2);
-                if (lane_on && p < units) acc[m][0] = a, acc2[m][0] = a2;
-            }
-        }
-        for (unsigned k = 0; trips > 1 && k < trips; k += 2) {
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const unsigned kk = k + j;
-                if (kk >= trips) break;
-                const unsigned u = p + kk * stride, nu = u + stride;
-                b[(j + 1) & 1].load(w + (nu < units ? nu : last) / L::lanes * KT::bytes, t);
-                const bool on = lane_on && u < units;
-                const unsigned uu = u < units ? u : last;
-                const int c = CN == 4 ? j + 2 * ((k >> 1) & 1) : j % CN;
-#pragma unroll
-                for (int m = 0; m < M; ++m) {
-                    if (m >= int(nm)) break;
-                    float a = acc[m][0], a2 = acc2[m][0];
-#pragma unroll
-                    for (int f = 1; f < CN; ++f)
-                        if (c == f) a = acc[m][f], a2 = acc2[m][f];
-                    lane_unit<KT, QT>(b[j & 1], uu, t, lq + m * qs, ld + m * ds, a, a2);
-#pragma unroll
-                    for (int f = 0; f < CN; ++f)
-                        if (on && c == f) acc[m][f] = a, acc2[m][f] = a2;
-                }
-                schedule_barrier();
-            }
-        }
-    }
-    const auto fold = [&](float (&a)[CN]) {
-        float s = a[0];
-        if constexpr (CN == 4) s = (a[0] + a[2]) + (a[1] + a[3]);
-        else if constexpr (CN == 2) s = a[0] + a[1];
-#pragma unroll
-        for (int d = TL / 2; d > 0; d /= 2) {
-            const float x = lane_xor(s, d);
-            s = stride > unsigned(d) ? s + x : s;
-        }
-        return s;
-    };
-#pragma unroll
-    for (int m = 0; m < M; ++m) {
-        const float s = fold(acc[m]);
-        if constexpr (CH == 2) out[m] = s + fold(acc2[m]);
-        else out[m] = s;
-    }
-}
 
 // CN is the chains lane_row holds a lane for the routed cluster, which the host picks the build by (backend_core.hpp step_chains).
 // Block row y below as.s.rows is the shared expert's row y of h when its rows are of the routed type (MfShared typed): the same rows on the shared call, then the row gate's sigmoid on the act.
 template <typename KT, int NS, int R, int CN, typename QT>
 __device__ inline void gate_up(const MfGateUpS& as, unsigned slice, unsigned y) {
     constexpr unsigned W = 4, QB = sizeof(QT);
-    constexpr unsigned M = __is_same(KT, rq::Q8_0) ? 1u : kShareM, QS = kStepIn * QB / 16, DS = kStepIn / 32;
-    __shared__ int4 lq[M * QS];
-    __shared__ float ld[M * DS];
-    __shared__ float sv[M][64];
+    __shared__ int4 lq[kStepIn * QB / 16];
+    __shared__ float ld[kStepIn / 32];
+    __shared__ float sv[64];
     const MfGateUp& a = as.g;
     const bool sh = !__is_same(KT, rq::Q8_0) && y < as.s.rows;
     RowCall rc;
@@ -6226,28 +6152,11 @@ __device__ inline void gate_up(const MfGateUpS& as, unsigned slice, unsigned y) 
     if (sh) rc = as.s.sc, col = y, yo = y;
     else if (!routed_entry(a.rc, rc, col, y)) return;
     const unsigned nin = (unsigned)a.nin;
-    // mi50-qwen4: a routed entry whose expert an earlier entry of the call also takes: the entries of one expert in call order, in
-    // groups of kShareM, are taken by the group's first, which loads the weights once for all of them (lane_row_m, the same bits).
-    unsigned long long es[kShareM];
-    unsigned nm = 1;
-    es[0] = sh ? 0ull : a.rc.first + y;
-    if (!sh && M > 1) {
-        const unsigned long long e = es[0], n = a.rc.first + gridDim.x;   // the call's entries: blocks below rows are the shared rows (first = -rows)
-        const unsigned id = a.rc.ids[e];
-        unsigned before = 0;
-        for (unsigned long long j = 0; j < e; ++j) before += a.rc.ids[j] == id;
-        if (before % kShareM) return;
-        for (unsigned long long j = e + 1; j < n && nm < kShareM; ++j)
-            if (a.rc.ids[j] == id) es[nm++] = j;
-    }
     {
-        for (unsigned m = 0; m < nm; ++m) {
-            const unsigned long long cm = sh ? col : es[m] / a.rc.per;
-            const int4* gq = (const int4*)((sh ? as.s.sq : a.q) + cm * (nin / 32) * 32 * QB);
-            const float* gd = (sh ? as.s.sdx : a.dx) + cm * (nin / 32);
-            for (unsigned i = threadIdx.x; i < nin * QB / 16; i += 64 * W) lq[m * QS + i] = gq[i];
-            for (unsigned i = threadIdx.x; i < nin / 32; i += 64 * W) ld[m * DS + i] = gd[i];
-        }
+        const int4* gq = (const int4*)((sh ? as.s.sq : a.q) + col * (nin / 32) * 32 * QB);
+        const float* gd = (sh ? as.s.sdx : a.dx) + col * (nin / 32);
+        for (unsigned i = threadIdx.x; i < nin * QB / 16; i += 64 * W) lq[i] = gq[i];
+        for (unsigned i = threadIdx.x; i < nin / 32; i += 64 * W) ld[i] = gd[i];
     }
     __syncthreads();
     const unsigned row_bytes = nin / KT::values * KT::bytes, ff = (unsigned)rc.nout[0], c0 = slice * 32;
@@ -6256,7 +6165,7 @@ __device__ inline void gate_up(const MfGateUpS& as, unsigned slice, unsigned y) 
         half_block_rows<NS, R>([&](unsigned lr) { return row_of(rc, lr < 32 ? c0 + lr : ff + c0 + lr - 32, row_bytes); }, (const signed char*)lq, ld, nin / 32,
                                [&](unsigned lr, const Row& r, float v) {
                                    *r.y = v;
-                                   sv[0][lr] = v;
+                                   sv[lr] = v;
                                });
     } else {
         const unsigned lane = threadIdx.x % 64, p = lane & 15, wave = threadIdx.x / 64, units = nin / KT::values * KRaw<KT>::Lane::lanes;
@@ -6265,29 +6174,17 @@ __device__ inline void gate_up(const MfGateUpS& as, unsigned slice, unsigned y) 
             const unsigned lr = pass * 4 * W + wave * 4 + lane / 16;
             const unsigned o = lr < 32 ? c0 + lr : ff + c0 + lr - 32;
             const Row r = row_of(rc, o, row_bytes);
-            if (nm == 1) {
-                const float s = lane_row<KT, CN, QT>(r.w, units, a.rc.c.cluster, p, lq, ld);
-                if (p == 0) {
-                    r.y[yo * r.nout] = s;
-                    sv[0][lr] = s;
-                }
-            } else {
-                float sm[kShareM];
-                lane_row_m<KT, CN, QT>(r.w, units, a.rc.c.cluster, p, lq, QS, ld, DS, nm, sm);
-                if (p == 0)
-                    for (unsigned m = 0; m < nm; ++m) {
-                        // routed_entry moved r.y to entry es[0]'s outputs; entry es[m]'s are (es[m] - es[0]) * nout further
-                        r.y[(es[m] - es[0]) * r.nout] = sm[m];
-                        sv[m][lr] = sm[m];
-                    }
+            const float s = lane_row<KT, CN, QT>(r.w, units, a.rc.c.cluster, p, lq, ld);
+            if (p == 0) {
+                r.y[yo * r.nout] = s;
+                sv[lr] = s;
             }
         }
     }
     __syncthreads();
-    for (unsigned m = 0; m < nm; ++m)
     if (threadIdx.x < 32) {
         const unsigned t = threadIdx.x;
-        const float g = sv[m][t], u = sv[m][32 + t];
+        const float g = sv[t], u = sv[32 + t];
         const float o = g / (1.0f + expf(-g)) * u;
         if (sh) {
             const float v = o * (1.0f / (1.0f + expf(-as.s.rg[y])));
@@ -6296,7 +6193,7 @@ __device__ inline void gate_up(const MfGateUpS& as, unsigned slice, unsigned y) 
             (void)twin_value<QT, TwinMax<QT>::value>(v, twin_amax(v), (QT*)as.s.stq + i, as.s.std_ + i / 32, (int)t);
             return;
         }
-        const unsigned long long i = es[m] * ff + c0 + t;
+        const unsigned long long i = (a.rc.first + y) * ff + c0 + t;
         a.act[i] = o;
         (void)twin_value<QT, TwinMax<QT>::value>(o, twin_amax(o), (QT*)a.aq + i, a.ad + i / 32, (int)t);
     }
