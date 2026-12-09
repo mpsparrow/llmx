@@ -204,6 +204,11 @@ equal, plain and drafted; decode ppl 5.60519, prompt ppl 8192 3.95453 as build79
 - Decode rows on `llmx_kv_index_scores_p` (`LLMX_SCORES16_MIN`, default now 1; the same ids): 381 -> 171 us a token at 32k.
 - Together at 32k: kernels 9173 -> 8881 us a token (-3.2%), wall 9781 -> 9504.
 - Grouped sparse attention for decode rows (`LLMX_SPARSE_DECODE=g4 / g8w`, default off): 596 / 520 against 482 us: slower.
+- **Candidate build92** (this branch; image `llmx-mi50:candidate` on the VM, production untouched): greedy ids at 6k / 25k equal
+  build79's, plain and drafted; drafting identity DM 3 / 5; decode ppl 5.60519; prompt ppl 4096x2 4.73824, 8192 3.95453; tool
+  calls (thinking off / high) OK. Served against production's build76 in one session, order 92 / 76 / 76 / 92 (`vm/cmpbench.py`):
+  prose 118.4, 114.8 vs 112.9, 118.3; code 141.4, 147.6 vs 143.6, 149.4 (level, mode noise); the server's ms a pass after a 69k
+  prompt 19.92, 20.71 vs 20.25, 21.33 (-2.3%), after 137k 19.89, 22.34 vs 21.92, 23.05 (-6%); prompt reading level.
 - The slow mode is not fclk under `high` either: sampling pp_dpm_fclk during tg128 shows level 7 (1278) in slow (112.8) and fast
   (121.6) runs alike, and the COMPUTE power profile does not change it (`q11`, 3 rounds).
 
