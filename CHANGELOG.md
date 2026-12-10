@@ -34,6 +34,7 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 
 ### Changed
 
+- Qwen4-35B-A3B Q8_0 `serve` decodes one request about 4% faster on two MI50s at int8 ([GPU kernels](docs/src/backends-gpu.md)).
 - `--lookup-storage auto` keeps a table the GPUs cannot hold in host memory where it fits ([usage](docs/USAGE.md)).
 - Qwen4-35B-A3B Q8_0 decodes 6 to 11% faster at 2k-16k depth on two MI50s via one-launch cooperative top-k selection ([GPU kernels](docs/src/backends-gpu.md)).
 - Flash-Next decodes about 7% faster on four MI50s at `--tensor-width 4` ([GPU kernels](docs/src/backends-gpu.md)).
@@ -124,6 +125,7 @@ Each entry is one short line that links the doc explaining it; reasons, flags an
 - `llmx logits` reserves KV for its prompt, not the whole context, which ran Qwen3-8B out of memory on a Radeon VII ([CLI](docs/src/cli-main.md)).
 - A request paused inside a block on a hybrid model and evicted to host memory comes back without recomputing its history ([Server](docs/SERVER.md)).
 - `serve` drafting no longer switches itself off after a slow pass ([server](docs/SERVER.md)).
+- A DeepSeek-V4.1 DFly2 sidecar on a tensor group is refused at load, before any output, not at the first draft ([USAGE](docs/USAGE.md)).
 - `bench --model --seqs N` no longer runs out of device memory at long prompts ([CLI](docs/src/cli-main.md)).
 - An idle `serve` no longer holds its lock while it takes host cache memory ahead, which kept new requests waiting up to 42 s ([server](docs/src/server.md)).
 - Decode over two R9700 cards on Windows no longer runs at the idle clock ([Vulkan backend](docs/src/backends-vulkan.md)).

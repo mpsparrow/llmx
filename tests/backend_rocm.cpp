@@ -2604,6 +2604,92 @@ void moe_step_bits(Backend& g) {
     }
 }
 
+// A decode moe_step of one row of 256 experts 2048 wide whose F32 router and row gate a load marked (repack_matrix) takes llmx_moe_step_route_j4_bf16 once their packs are done, every value BF16-exact.
+// Its picks, weights, scores, row gate and output are the bits of the F32 route (llmx_moe_step_route_j4); one inexact value in either matrix keeps the F32 route, as does a device without the fused step.
+void moe_route_bf16(Backend& g) {
+    const size_t nin = 2048, ne = 256, k = 8, ff = 512, few = 24;
+    const bool fused = rocm_device(used[0]).arch.rfind("gfx906", 0) == 0 && rocm_device(used[0]).caps.subgroup_size == 64;
+    const auto exact = [](float v) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        u &= 0xffff0000u;
+        std::memcpy(&v, &u, 4);
+        return v;
+    };
+    std::vector<float> h = row_classes::values(nin, 181), rgw = row_classes::values(nin, 182, 0.01f);
+    for (float& v : rgw) v = exact(v);
+    double hh = 0;
+    for (float v : h) hh += double(v) * v;
+    std::vector<float> router(ne * nin);
+    for (size_t e = 0; e < ne; ++e) {
+        const double score = e < few ? 1.0 + 0.17 * double((e * 7) % few) : -10.0;
+        for (size_t i = 0; i < nin; ++i) router[e * nin + i] = exact(float(h[i] * score / hh));
+    }
+    const std::vector<float> zero(nin, 0.0f);
+    auto hb = g.adopt(h.data(), nin * 4), zb = g.adopt(zero.data(), nin * 4);
+    const std::vector<uint8_t> wgate = q8_matrix(nin, ff * ne, 183), wup = q8_matrix(nin, ff * ne, 184), wdown = q8_matrix(ff, nin * ne, 185);
+    const std::vector<uint8_t> sg = q8_matrix(nin, ff, 186), su = q8_matrix(nin, ff, 187), sd = q8_matrix(ff, nin, 188);
+    auto wg = g.adopt(wgate.data(), wgate.size()), wu = g.adopt(wup.data(), wup.size()), wd = g.adopt(wdown.data(), wdown.size());
+    auto sgb = g.adopt(sg.data(), sg.size()), sub = g.adopt(su.data(), su.size()), sdb = g.adopt(sd.data(), sd.size());
+    const uint32_t q8 = quant::GGML_TYPE_Q8_0, f32 = quant::GGML_TYPE_F32;
+    struct Run {
+        std::map<std::string, size_t> launches;
+        std::vector<float> scores, ids, weights, rg, y;
+        bool marked = true;
+    };
+    // One decode step on router and row gate buffers of these values, marked as a load marks them where `mark`, after a sync that sees their packs done.
+    const auto run = [&](const std::vector<float>& rv, const std::vector<float>& gv, bool mark) {
+        auto rb = g.adopt(rv.data(), rv.size() * 4), gb = g.adopt(gv.data(), nin * 4);
+        Run r;
+        if (mark) r.marked = g.repack_matrix({f32, {rb.get(), 0}}, nin, ne) && g.repack_matrix({f32, {gb.get(), 0}}, nin, 1);
+        g.sync();
+        BufferPtr scores = g.alloc(ne * 4), ids = g.alloc(k * 4), weights = g.alloc(k * 4), gate = g.alloc(k * ff * 4), up = g.alloc(k * ff * 4), act = g.alloc(k * ff * 4);
+        BufferPtr sgate = g.alloc(ff * 4), sup = g.alloc(ff * 4), sact = g.alloc(ff * 4), rg = g.alloc(4), y = g.alloc(nin * 4);
+        std::vector<RowRun> scratch;
+        MoeShared sh{Projection{{q8, {sgb.get(), 0}}, {sgate.get(), 0}, ff}, Projection{{q8, {sub.get(), 0}}, {sup.get(), 0}, ff}, {q8, {sdb.get(), 0}}, {sact.get(), 0},
+                     Projection{{f32, {gb.get(), 0}}, {rg.get(), 0}, 1}};
+        MoeStep st{Projection{{f32, {rb.get(), 0}}, {scores.get(), 0}, ne}, k, backend::RouteRule::softmax(true), {ids.get(), 0}, {weights.get(), 0},
+                   Projection{{q8, {wg.get(), 0}}, {gate.get(), 0}, ff}, Projection{{q8, {wu.get(), 0}}, {up.get(), 0}, ff}, {q8, {wd.get(), 0}}, {act.get(), 0}, &sh, zb.get(), &scratch};
+        const RowRun decode[1] = {{1, 1}};
+        rocm_take_launches(g);
+        g.moe_step(st, {hb.get(), 0}, {y.get(), 0}, nin, 1, {decode, 1}, Dtype::int8);
+        r.launches = rocm_take_launches(g);
+        r.scores = read(g, *scores, ne), r.ids = read(g, *ids, k), r.weights = read(g, *weights, k), r.rg = read(g, *rg, 1), r.y = read(g, *y, nin);
+        return r;
+    };
+    const auto same_run = [](const Run& a, const Run& b) { return same(a.scores, b.scores) && same(a.ids, b.ids) && same(a.weights, b.weights) && same(a.rg, b.rg) && same(a.y, b.y); };
+    // An int8 run with the tuned kernels, as a load of Qwen4-35B-A3B at --dtype int8 sets it; the test's default is the generic kernels at f16.
+    g.set_run_dtype(Dtype::int8, true);
+    g.generic_kernels(false);
+    const Run base = run(router, rgw, false), copied = run(router, rgw, true);
+    if (!fused) {
+        require(!copied.marked, "a device without the fused step keeps no BF16 copy of an F32 router");
+        require(same_run(base, copied), "a marked F32 router gives the unmarked one's bits on a device without the fused step");
+        g.generic_kernels(true);
+        g.set_run_dtype(Dtype::f16, true);
+        return;
+    }
+    require(base.launches.count("llmx_moe_step_route_j4") && !base.launches.count("llmx_moe_step_route_j4_bf16"), "an unmarked F32 router of one row of 256 experts takes llmx_moe_step_route_j4");
+    require(copied.marked, "a load keeps a BF16 copy of an F32 router and row gate of one row of 256 experts 2048 wide");
+    require(copied.launches.count("llmx_moe_step_route_j4_bf16") && !copied.launches.count("llmx_moe_step_route_j4"), "a BF16-exact marked router and row gate take llmx_moe_step_route_j4_bf16");
+    require(same_run(base, copied), "the BF16 route's scores, picks, weights, row gate and output are the F32 route's bits");
+    // One value with low bits in the router, then in the row gate: the F32 route with its own bits.
+    for (const bool in_router : {true, false}) {
+        std::vector<float> rv = router, gv = rgw;
+        float& v = in_router ? rv[3 * nin + 17] : gv[17];
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        u |= 1;
+        std::memcpy(&v, &u, 4);
+        const std::string what = in_router ? "router" : "row gate";
+        const Run plain = run(rv, gv, false), kept = run(rv, gv, true);
+        require(kept.launches.count("llmx_moe_step_route_j4") && !kept.launches.count("llmx_moe_step_route_j4_bf16"), "a marked " + what + " with an inexact value keeps llmx_moe_step_route_j4");
+        require(same_run(plain, kept), "a marked " + what + " with an inexact value gives the F32 route's bits");
+    }
+    g.generic_kernels(true);
+    g.set_run_dtype(Dtype::f16, true);
+}
+
 // moe_step's times, printed, never asserted: Qwen3.6-35B-A3B's layer (2048 wide, 8 of 256 experts, ff 512, Q8_0 shared expert) at its gate, up and down types, fused and through the base's ops.
 // h cycles through eight sets of rows so the picks move among 64 filled experts, about 120 MB of rows, outside the L2 cache; each arm prints its median us a step and its launches.
 void moe_rates(Backend& g) {
@@ -2903,6 +2989,114 @@ void moe_rows_bits(Backend& g) {
     // One row at ff 320 is 110 workgroups, which the wide build holds resident on a 60-unit gfx906; the rows near the break-even are far past it.
     if (fused) require(wide_runs > 0 && lean_runs > 0, "the fused gate+up takes the wide build where its grid is resident and the lean one elsewhere");
     if (fused) require(routes_run.size() == 10, "each of the ten route builds ran, " + std::to_string(routes_run.size()) + " did");
+}
+
+// Expert-grouped fused Q8_0 moe_step over 2 to 128 generated rows at nin 2048 against the base's ops (Backend::moe_step) bit for bit.
+void moe_grouped_q8_bits(Backend& g) {
+    const size_t nin = 2048, few = 24;
+    const bool fused = rocm_device(used[0]).arch.rfind("gfx906", 0) == 0 && rocm_device(used[0]).caps.subgroup_size == 64;
+    struct Shape { size_t ne, k, ff; };
+    const Shape shapes[] = {{256, 8, 256}, {256, 6, 128}, {64, 8, 256}};
+    const size_t row_counts[] = {1, 2, 4, 16, 32, 64, 128};
+    const size_t max_rows = 128;
+    for (const Shape& sh : shapes) {
+        const size_t ne = sh.ne, k = sh.k, ff = sh.ff;
+        const auto spot = [&](size_t e) { return ne == 64 ? e : e / 2 + (e % 2) * (ne - 64); };
+        const std::vector<float> h0 = row_classes::values(nin, 211), noise = row_classes::values(max_rows * nin, 212, 0.25f), rgw = row_classes::values(nin, 213, 0.01f);
+        const std::vector<float> rnoise = row_classes::values(few * nin, 214, 0.02f);
+        std::vector<float> h(max_rows * nin);
+        for (size_t i = 0; i < h.size(); ++i) h[i] = h0[i % nin] + noise[i];
+        double hh = 0;
+        for (float v : h0) hh += double(v) * v;
+        std::vector<float> router(ne * nin);
+        for (size_t e = 0; e < ne; ++e)
+            for (size_t i = 0; i < nin; ++i) router[e * nin + i] = float(h0[i] * -10.0 / hh);
+        for (size_t e = 0; e < few; ++e) {
+            const size_t t = e == 10 ? 17 : e == 21 ? 20 : e;
+            const double score = 1.0 + 0.17 * double((t * 7) % few);
+            for (size_t i = 0; i < nin; ++i) router[spot(e) * nin + i] = float(h0[i] * score / hh) + rnoise[t * nin + i];
+        }
+        const std::vector<float> zero(max_rows * nin, 0.0f);
+        auto hb = g.adopt(h.data(), h.size() * 4), zb = g.adopt(zero.data(), zero.size() * 4);
+        auto rb = g.adopt(router.data(), router.size() * 4), gb = g.adopt(rgw.data(), rgw.size() * 4);
+        const auto stack = [&](size_t width, size_t rows, uint32_t seed) {
+            const std::vector<uint8_t> m = q8_matrix(width, few * rows, seed);
+            const size_t eb = quant::row_bytes(quant::GGML_TYPE_Q8_0, width, rows);
+            BufferPtr b = g.alloc(quant::row_bytes(quant::GGML_TYPE_Q8_0, width, ne * rows));
+            for (size_t e = 0; e < few; ++e) g.write(*b, spot(e) * eb, m.data() + e * eb, eb);
+            return b;
+        };
+        const BufferPtr wg = stack(nin, ff, 215), wu = stack(nin, ff, 216), wd = stack(ff, nin, 217);
+        const std::vector<uint8_t> sg = q8_matrix(nin, ff, 218), su = q8_matrix(nin, ff, 219), sd = q8_matrix(ff, nin, 220);
+        auto sgb = g.adopt(sg.data(), sg.size()), sub = g.adopt(su.data(), su.size()), sdb = g.adopt(sd.data(), sd.size());
+        for (const size_t rows : row_counts) {
+            const std::string at = "grouped Q8_0 " + std::to_string(rows) + " rows, " + std::to_string(k) + " of " + std::to_string(ne) + " experts, ff " + std::to_string(ff);
+            const size_t entries = rows * k;
+            struct Out {
+                BufferPtr scores, ids, weights, gate, up, act, sgate, sup, sact, rg, y;
+                std::vector<RowRun> scratch;
+            };
+            const auto outs = [&] {
+                return Out{g.alloc(rows * ne * 4), g.alloc(entries * 4), g.alloc(entries * 4), g.alloc(entries * ff * 4), g.alloc(entries * ff * 4), g.alloc(entries * ff * 4),
+                           g.alloc(rows * ff * 4), g.alloc(rows * ff * 4), g.alloc(rows * ff * 4), g.alloc(rows * 4), g.alloc(rows * nin * 4), {}};
+            };
+            Out o[3] = {outs(), outs(), outs()};
+            MoeShared shr[3];
+            MoeStep st[3];
+            for (int a = 0; a < 3; ++a) {
+                shr[a] = MoeShared{Projection{{quant::GGML_TYPE_Q8_0, {sgb.get(), 0}}, {o[a].sgate.get(), 0}, ff},
+                                   Projection{{quant::GGML_TYPE_Q8_0, {sub.get(), 0}}, {o[a].sup.get(), 0}, ff}, {quant::GGML_TYPE_Q8_0, {sdb.get(), 0}}, {o[a].sact.get(), 0},
+                                   Projection{{quant::GGML_TYPE_F32, {gb.get(), 0}}, {o[a].rg.get(), 0}, 1}};
+                st[a] = MoeStep{Projection{{quant::GGML_TYPE_F32, {rb.get(), 0}}, {o[a].scores.get(), 0}, ne}, k, backend::RouteRule::softmax(true), {o[a].ids.get(), 0},
+                                {o[a].weights.get(), 0}, Projection{{quant::GGML_TYPE_Q8_0, {wg.get(), 0}}, {o[a].gate.get(), 0}, ff}, Projection{{quant::GGML_TYPE_Q8_0, {wu.get(), 0}}, {o[a].up.get(), 0}, ff},
+                                {quant::GGML_TYPE_Q8_0, {wd.get(), 0}}, {o[a].act.get(), 0}, &shr[a], zb.get(), &o[a].scratch};
+            }
+            const RowRun generated[1] = {{rows, 1}};
+            rocm_take_launches(g);
+            g.Backend::moe_step(st[0], {hb.get(), 0}, {o[0].y.get(), 0}, nin, rows, {generated, 1}, Dtype::int8);
+            const auto base = rocm_take_launches(g);
+            bool glued = false;
+            for (const auto& [name, n] : base) glued = glued || (name.size() > 4 && name.compare(name.size() - 4, 4, "_glu") == 0);
+            g.moe_step(st[1], {hb.get(), 0}, {o[1].y.get(), 0}, nin, rows, {generated, 1}, Dtype::int8);
+            const auto step = one_chain(rocm_take_launches(g));
+            const bool unkept_arm = rows == 2 || rows == 128;
+            std::map<std::string, size_t> unkept;
+            if (unkept_arm) {
+                g.write(*hb, 0, h.data(), rows * nin * 4);
+                rocm_take_launches(g);
+                g.moe_step(st[2], {hb.get(), 0}, {o[2].y.get(), 0}, nin, rows, {generated, 1}, Dtype::int8);
+                unkept = rocm_take_launches(g);
+            }
+            size_t step_twins = 0, unkept_twins = 0;
+            for (const auto& [name, n] : step) step_twins += name.rfind("llmx_twin", 0) == 0 ? n : 0;
+            for (const auto& [name, n] : unkept) unkept_twins += name.rfind("llmx_twin", 0) == 0 ? n : 0;
+            if (fused && rows >= 2) {
+                const std::string up_k = rows > 64 ? "llmx_moe_step_up_q8_0_g2" : "llmx_moe_step_up_q8_0_g";
+                require(step.size() == 4 && step.count("llmx_moe_step_route_g") == 1 && step.count(up_k) == 1 &&
+                        step.count("llmx_moe_step_down_q8_0_g") == 1 && step.count("llmx_moe_combine4_shared") == 1 && step_twins == 0,
+                        "grouped Q8_0 moe_step is the four expert-grouped fused launches with no twin launch, " + at);
+                if (unkept_arm)
+                    require(unkept.size() == 4 && unkept.count("llmx_moe_step_route_g") == 1 && unkept_twins == 0,
+                            "grouped Q8_0 moe_step with h twin unkept builds it in route_g, " + at);
+            }
+            for (int a = 1; a < (unkept_arm ? 3 : 2); ++a) {
+                const std::string of = std::string(a == 2 ? "h twin unkept, " : "") + at;
+                require(same(read(g, *o[0].ids, entries), read(g, *o[a].ids, entries)), "grouped ids match base, " + of);
+                require(same(read(g, *o[0].weights, entries), read(g, *o[a].weights, entries)), "grouped weights match base, " + of);
+                require(same(read(g, *o[0].scores, rows * ne), read(g, *o[a].scores, rows * ne)), "grouped scores match base, " + of);
+                require(same(read(g, *o[0].rg, rows), read(g, *o[a].rg, rows)), "grouped row_gate matches base, " + of);
+                if (!glued) {
+                    require(same(read(g, *o[0].gate, entries * ff), read(g, *o[a].gate, entries * ff)), "grouped gate matches base, " + of);
+                    require(same(read(g, *o[0].up, entries * ff), read(g, *o[a].up, entries * ff)), "grouped up matches base, " + of);
+                }
+                require(same(read(g, *o[0].act, entries * ff), read(g, *o[a].act, entries * ff)), "grouped act matches base, " + of);
+                require(same(read(g, *o[0].sgate, rows * ff), read(g, *o[a].sgate, rows * ff)), "grouped sgate matches base, " + of);
+                require(same(read(g, *o[0].sup, rows * ff), read(g, *o[a].sup, rows * ff)), "grouped sup matches base, " + of);
+                require(same(read(g, *o[0].sact, rows * ff), read(g, *o[a].sact, rows * ff)), "grouped sact matches base, " + of);
+                require(same(read(g, *o[0].y, rows * nin), read(g, *o[a].y, rows * nin)), "grouped y matches base, " + of);
+            }
+        }
+    }
 }
 
 // A one-column Q8_0 group of four to six projections in one pair launch (kernels/int16.gpu, LLMX_PAIR), each output the bits of its projection's own matmul: Inkling-2-Mini's attention groups at 2304 values and a small group at 512.
@@ -3367,7 +3561,7 @@ void hyper_mix_bits(Backend& g, Backend* other = nullptr) {
         Dtype dt = Dtype::int8;
     };
     // Widths of a multiple of 1280 mix under the entry rule (hc_entry_rows), so the widest shapes here sit just beside it, and Q4_K rows take the same launches with the row kernels' bits (k_rows at the row's cluster).
-    // A Q8_0 column that hc_q8_fits takes is one llmx_hc_mix_q8 launch and 2 to 8 such columns one llmx_hc_mix_q8c launch; Q8_0 rows of an odd block count run the chain, whose rows take the quarter order (docs/src/backends-gpu.md).
+    // A Q8_0 column that hc_q8_fits takes is one llmx_hc_mix_q8 launch and 2 to 128 such columns one llmx_hc_mix_q8c launch; Q8_0 rows of an odd block count run the chain, whose rows take the quarter order (docs/src/backends-gpu.md).
     const Shape shapes[] = {{4, 2304, 320, true}, {4, 2304, 320, false}, {2, 512, 64, true}, {2, 256, 64, true}, {4, 2048, 256, true}, {4, 512, 64, true}, {4, 2048, 256, false},
                             {4, 576, 64, true}, {4, 2048, 288, true}, {4, 384, 32, true}, {3, 352, 64, true}, {4, 2048, 256, true, quant::GGML_TYPE_Q4_K}, {4, 2048, 256, false, quant::GGML_TYPE_Q4_K}, {2, 512, 256, true, quant::GGML_TYPE_Q4_K},
                             {4, 2048, 256, true, quant::GGML_TYPE_Q4_K, Dtype::f16}, {4, 2048, 256, false, quant::GGML_TYPE_Q4_K, Dtype::f16},
@@ -3375,7 +3569,7 @@ void hyper_mix_bits(Backend& g, Backend* other = nullptr) {
     // The fused mix runs on a 64-lane wave at int8 alone (hyper_mix's fit); other waves and the f16 class run the chain, which those calls must then launch.
     const bool wave64 = rocm_device(used[other ? 1 : 0]).caps.subgroup_size == 64;
     for (const Shape& sh : shapes)
-        for (size_t rows : {1, 2, 3, 4, 5, 8, 9, 13, 16}) {
+        for (size_t rows : {1, 2, 3, 4, 5, 8, 9, 13, 16, 64, 128, 129}) {
             const size_t width = sh.streams * sh.dim, nout = 64;
             const bool q8 = sh.type == quant::GGML_TYPE_Q8_0, fuses = wave64 && sh.dt == Dtype::int8 && (!q8 || (width / 32 % 2 == 0 && sh.low / 32 % 2 == 0));
             const std::vector<uint8_t> down = q8 ? q8_matrix(width, sh.low, 151) : typed_matrix(sh.type, width, sh.low, 151),
@@ -3414,22 +3608,35 @@ void hyper_mix_bits(Backend& g, Backend* other = nullptr) {
             // Each column alone, as a decode row.
             for (size_t r = 0; r < rows; ++r) g.hyper_mix({s[2].out.get(), r * sh.dim}, {xb.get(), r * width}, mix(s[2], r), 1, sh.streams, sh.dim, sh.low, 1e-6f, {decode, 1}, sh.dt);
             const auto alone = rocm_take_launches(g);
-            size_t launches = 0, wanted = 0;
-            for (const auto& [k, v] : fused) launches += k.rfind("llmx_hc_mix", 0) == 0 ? v : 0;
-            for (size_t left = rows; left; left -= std::min<size_t>(left, 8)) ++wanted;
+            size_t launches = 0, wanted = 0, wide_chunks = 0, mid_chunks = 0;
+            for (const auto& [k, v] : fused) launches += (k.rfind("llmx_hc_mix", 0) == 0 || k.rfind("llmx_hc_wide_", 0) == 0) ? v : 0;
+            const bool q8_one = q8 && sh.streams == 4 && sh.inject && sh.dim <= 2048 && sh.low <= 256 && sh.dim / 32 <= (sh.low + 3) / 4 + 4;
+            const size_t per = q8_one ? 128 : 8;
+            for (size_t left = rows; left;) {
+                const size_t n = std::min<size_t>(left, per);
+                left -= n;
+                if (q8_one && n >= 16) wanted += 4, ++wide_chunks;
+                else {
+                    ++wanted;
+                    if (n > 1) ++mid_chunks;
+                }
+            }
             const std::string at = std::string(quant::storage_type(sh.type)->name) + (sh.dt == Dtype::f16 ? " f16 " : " ") + std::to_string(sh.streams) + "x" + std::to_string(sh.dim) + " low " + std::to_string(sh.low) + (sh.inject ? " with inject gates" : "") + ", " +
                                    std::to_string(rows) + " rows";
             require(chain_fused == 0, "the hyper mix's chain launches no llmx_hc_mix, " + at);
-            // A type's builds: llmx_hc_mix and llmx_hc_mix8 for Q8_0, llmx_hc_mix_q8 and llmx_hc_mix_q8c where hc_q8_fits, the type's name after them for a K type (llmx_hc_mix_q4_k).
+            // A type's builds: llmx_hc_mix and llmx_hc_mix8 for Q8_0, llmx_hc_mix_q8 / llmx_hc_mix_q8c / llmx_hc_wide_* where hc_q8_fits, the type's name after them for a K type.
             std::string suffix = q8 ? "" : "_" + std::string(quant::storage_type(sh.type)->name) + (sh.dt == Dtype::f16 ? "16" : "");
             for (char& ch : suffix) ch = (char)std::tolower((unsigned char)ch);
-            const bool q8_one = q8 && sh.streams == 4 && sh.inject && sh.dim <= 2048 && sh.low <= 256 && sh.dim / 32 <= (sh.low + 3) / 4 + 4;
             const std::string one = q8_one ? "llmx_hc_mix_q8" : "llmx_hc_mix" + suffix, eight = q8_one ? "llmx_hc_mix_q8c" : "llmx_hc_mix8" + suffix;
-            if (fuses && q8_one && rows > 1) require((fused.count(one) != 0) == (rows % 8 == 1), "a lone last column is llmx_hc_mix_q8 where its shape fits, " + at);
-            const size_t wide = fused.count(eight) ? fused.at(eight) : 0;
+            if (fuses && q8_one && rows > 1) require((fused.count(one) != 0) == (rows % per == 1), "a lone last column is llmx_hc_mix_q8 where its shape fits, " + at);
+            const size_t mid = fused.count(eight) ? fused.at(eight) : 0;
+            const size_t wp = fused.count("llmx_hc_wide_prep") ? fused.at("llmx_hc_wide_prep") : 0,
+                         wi = fused.count("llmx_hc_wide_injg") ? fused.at("llmx_hc_wide_injg") : 0,
+                         wd = fused.count("llmx_hc_wide_down") ? fused.at("llmx_hc_wide_down") : 0,
+                         wu = fused.count("llmx_hc_wide_up_mix") ? fused.at("llmx_hc_wide_up_mix") : 0;
             if (!fuses) require(launches == 0 && std::none_of(alone.begin(), alone.end(), [](const auto& kv) { return kv.first.rfind("llmx_hc_mix", 0) == 0; }), "the hyper mix off a 64-lane wave, at f16 or on Q8_0 rows of an odd block count launches no llmx_hc_mix, " + at);
-            if (fuses) require(launches == wanted && wide == rows / 8 + (rows % 8 > 1) && (rows > 1 || fused.count(one)), "the hyper mix is launches of 8 columns at most of " + eight + " and " + one + " for one, " + at);
-            for (const auto& [k, v] : fused) require(!fuses || k.rfind("llmx_hc_mix", 0) == 0, "the fused hyper mix launches " + k + ", " + at);
+            if (fuses) require(launches == wanted && mid == mid_chunks && wp == wide_chunks && wi == wide_chunks && wd == wide_chunks && wu == wide_chunks && (rows > 1 || fused.count(one)), "the hyper mix is launches of " + std::to_string(per) + " columns at most of " + eight + " / llmx_hc_wide_* and " + one + " for one, " + at);
+            for (const auto& [k, v] : fused) require(!fuses || k.rfind("llmx_hc_mix", 0) == 0 || k.rfind("llmx_hc_wide_", 0) == 0, "the fused hyper mix launches " + k + ", " + at);
             require(!fuses || (alone.size() == 1 && alone.count(one) && alone.at(one) == rows), "a column alone is one llmx_hc_mix launch, " + at);
             require(!fuses || twins == 0, "a product of the fused mix's output reads its kept twin, " + at);
             for (int k = 1; k < 3; ++k) {
@@ -3446,6 +3653,29 @@ void hyper_mix_bits(Backend& g, Backend* other = nullptr) {
                 if (sh.inject) require(same(read(g, *s[0].injg, rows * sh.streams), read(g, *s[k].injg, rows * sh.streams)), says("inject gates"));
             }
             require(same(read(g, *s[0].y, rows * nout), read(g, *s[1].y, rows * nout)), "a product of the fused mix's output and twin is the chain's, " + at);
+            if (!sh.inject) continue;
+            // Generated rows' inject before the mix, which one llmx_hc_mix_q8c launch takes where the width joins, with the bits of llmx_inject_streams before the chain.
+            const std::vector<float> blk = row_classes::values(rows * sh.dim, 157), gin = row_classes::values(rows * sh.streams, 158);
+            auto bb = g.adopt(blk.data(), blk.size() * 4), gb = g.adopt(gin.data(), gin.size() * 4);
+            BufferPtr xs[2] = {g.adopt(x.data(), x.size() * 4), g.adopt(x.data(), x.size() * 4)};
+            Slots j[2] = {slots(), slots()};
+            g.inject_streams({xs[0].get(), 0}, {bb.get(), 0}, {gb.get(), 0}, rows, sh.streams, sh.dim);
+            g.Backend::hyper_mix({j[0].out.get(), 0}, {xs[0].get(), 0}, mix(j[0], 0), rows, sh.streams, sh.dim, sh.low, 1e-6f, {generated, 1}, sh.dt);
+            rocm_take_launches(g);
+            g.inject_streams({xs[1].get(), 0}, {bb.get(), 0}, {gb.get(), 0}, rows, sh.streams, sh.dim);
+            g.hyper_mix({j[1].out.get(), 0}, {xs[1].get(), 0}, mix(j[1], 0), rows, sh.streams, sh.dim, sh.low, 1e-6f, {generated, 1}, sh.dt);
+            const auto folded = rocm_take_launches(g);
+            // One row's inject joins llmx_hc_join_q8 at the same widths, and llmx_hc_join_q4_k on 4 Q4_K streams of whole blocks of 256 up to 2048.
+            const bool q4_join = fuses && sh.type == quant::GGML_TYPE_Q4_K && sh.streams == 4 && sh.dim <= 2048 && rows == 1;
+            const bool folds = (fuses && q8_one && rows <= per && sh.dim % 256 == 0) || (q4_join && sh.dim % 256 == 0);
+            const std::string fold_k = (q8_one && rows >= 16) ? "llmx_hc_wide_prep" : eight;
+            require(folded.count("llmx_inject_streams") == (folds ? 0u : 1u) && (!folds || rows == 1 || folded.count(fold_k) == 1), "the inject before " + std::to_string(rows) + " joining columns folds into the mix, " + at);
+            require(same(read(g, *xs[0], rows * width), read(g, *xs[1], rows * width)), "the injected streams are llmx_inject_streams', " + at);
+            require(same(read(g, *j[0].out, rows * sh.dim), read(g, *j[1].out, rows * sh.dim)), "the mix after an inject has the chain's outputs, " + at);
+            require(same(read(g, *j[0].normed, rows * width), read(g, *j[1].normed, rows * width)), "the mix after an inject has the chain's normed streams, " + at);
+            require(same(read(g, *j[0].low, rows * sh.low), read(g, *j[1].low, rows * sh.low)), "the mix after an inject has the chain's low rows, " + at);
+            require(same(read(g, *j[0].gates, rows * width), read(g, *j[1].gates, rows * width)), "the mix after an inject has the chain's gates, " + at);
+            require(same(read(g, *j[0].injg, rows * sh.streams), read(g, *j[1].injg, rows * sh.streams)), "the mix after an inject has the chain's inject gates, " + at);
         }
 }
 
@@ -4976,36 +5206,40 @@ void busy_times() {
     require(h != nullptr, "a ROCm handoff to a ROCm reader is made");
     if (!h) return;
     const BufferPtr box = d[0]->alloc(bytes, Memory::host_visible), rows = d[0]->alloc(bytes), dst = d[1]->alloc(bytes);
-    const Ticket last = d[1]->submit(), idle = d[0]->submit();
-    d[1]->wait(last);
-    d[0]->wait(idle);
-    // Copies queued on the sender until they hold it 50 ms by its own busy time, ahead of the rows the reader waits for.
-    int count = 32;
-    for (double one = 0; count < 4096; count *= 2) {
+    // The calibration keeps the least time per copy it sees: a host descheduled between chunk flushes leaves the device idle inside a submission's span, which only lengthens it.
+    double one = held > 0 ? held / 32 : 1.0;
+    for (int count = 32; count < 4096; count *= 2) {
         for (int i = 0; i < count; ++i) d[0]->copy(*to, 0, *from, 0, big);
         const Ticket t = d[0]->submit();
         d[0]->wait(t);
-        one = d[0]->busy_ms(t - 1, t) / count;
-        if (one > 0 && one * count * 2 >= 50) {
-            count = std::max(1, (int)std::ceil(50 / one));
-            break;
-        }
+        const double each = d[0]->busy_ms(t - 1, t) / count;
+        if (each > 0) one = std::min(one, each);
+        if (each * count * 2 >= 50) break;
     }
-    const Ticket ahead = d[0]->submit();
-    d[0]->wait(ahead);
-    for (int i = 0; i < count; ++i) d[0]->copy(*to, 0, *from, 0, big);
-    h->begin();
-    d[0]->copy(*box, 0, *rows, 0, bytes);
-    h->sent();
-    const auto t1 = std::chrono::steady_clock::now();
-    h->take(0, *dst, 0, *box, 0, bytes);
-    h->taken(0);
-    const Ticket took = d[1]->submit(), sent = d[0]->submit();
-    d[1]->wait(took);
-    d[0]->wait(sent);
-    const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(), sender = d[0]->busy_ms(ahead, sent), took_ms = d[1]->busy_ms(last, took);
-    std::printf("backend-rocm: a reader held %.3f ms of %.3f ms behind %.3f ms of the sender's copies\n", took_ms, waited, sender);
-    require(sender >= 45 && waited >= 0.9 * sender && took_ms >= 0 && took_ms < 10, "a reader's busy time counted its wait for the sender's copies");
+    // Copies queued on the sender until they hold it 50 ms, ahead of the rows the reader waits for. A host gap can still spoil that setup, so only it is retried; the reader's own time is checked on every attempt.
+    bool behind = false;
+    for (int attempt = 0; attempt < 4 && !behind; ++attempt) {
+        const int count = std::max(1, (int)std::ceil(50 / one));
+        const Ticket last = d[1]->submit(), ahead = d[0]->submit();
+        d[1]->wait(last);
+        d[0]->wait(ahead);
+        for (int i = 0; i < count; ++i) d[0]->copy(*to, 0, *from, 0, big);
+        h->begin();
+        d[0]->copy(*box, 0, *rows, 0, bytes);
+        h->sent();
+        const auto t1 = std::chrono::steady_clock::now();
+        h->take(0, *dst, 0, *box, 0, bytes);
+        h->taken(0);
+        const Ticket took = d[1]->submit(), sent = d[0]->submit();
+        d[1]->wait(took);
+        d[0]->wait(sent);
+        const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(), sender = d[0]->busy_ms(ahead, sent), took_ms = d[1]->busy_ms(last, took);
+        std::printf("backend-rocm: a reader held %.3f ms of %.3f ms behind %.3f ms of the sender's copies (%d copies, attempt %d)\n", took_ms, waited, sender, count, attempt + 1);
+        require(took_ms >= 0 && took_ms < 10, "a reader's busy time counted its wait for the sender's copies");
+        behind = sender >= 45 && waited >= 0.9 * sender;
+        if (sender > 0 && sender < 45) one = std::min(one, sender / count);
+    }
+    require(behind, "no attempt held a reader 45 ms behind the sender's copies");
 }
 
 // Device-side crossings (Backend::handoff): device 0 sends rows through a host-visible buffer to every other device, each reader's queue waiting on the sender's, with every device's backend alive.
@@ -8351,7 +8585,9 @@ int main(int argc, char** argv) {
         // `step` runs only the fused moe_step's bit checks against the base's ops.
         if (argc > 1 && std::string(argv[1]) == "step") {
             moe_step_bits(*g);
+            moe_route_bf16(*g);
             moe_rows_bits(*g);
+            moe_grouped_q8_bits(*g);
             std::cout << (failures ? "backend-rocm step: FAIL\n" : "backend-rocm step: PASS\n");
             return failures ? 1 : 0;
         }
@@ -8413,6 +8649,7 @@ int main(int argc, char** argv) {
             hc_join_bits(*g);
             moe_step_bits(*g);
             moe_rows_bits(*g);
+            moe_grouped_q8_bits(*g);
             std::cout << (failures ? "backend-rocm twins: FAIL\n" : "backend-rocm twins: PASS\n");
             return failures ? 1 : 0;
         }
@@ -8505,8 +8742,10 @@ int main(int argc, char** argv) {
         if (rocm_devices(2).size() == 2) hyper_mix_bits(*rocm_backend(1), g.get());
         hc_join_bits(*g);
         moe_step_bits(*g);
+        moe_route_bf16(*g);
         twin_checks::delta_step_bits(*g, rocm_device(used[0]).caps, rocm_take_launches, require);
         moe_rows_bits(*g);
+            moe_grouped_q8_bits(*g);
         walk_rows_bits(*g);
         walk_half8_combine_bits(*g);
         moe().combine4(*g);

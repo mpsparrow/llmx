@@ -69,7 +69,7 @@ struct Role {
     bool aliased = false;                          // that view is its alias's
     Shard shard{};
     uint64_t sides = 0;   // a table stored [in, out / sides, sides], as a kernel's two sides are; 0 for [in, out]
-    bool repack = false;  // a product matrix a load may repack in place into a kernel's record layout (Backend::repack_matrix)
+    bool repack = false;  // a product matrix a load may repack in place into a kernel's record layout, or keep a copy of beside in one (Backend::repack_matrix)
 };
 
 // Whether a tensor of `shape` and `type` fits `role` by its kind: a stack's or a sided table's exact three axes, or `in` first, F32 for a norm or a table, `out` second for the rest, or rows inside `tensor_rows`, and every further axis one.
@@ -237,6 +237,8 @@ struct ModelPlan {
     size_t draft_window = 0;
     // Whether a draft call's rows attend causally; a non-causal drafter's rows each see the whole block (KVView::causal).
     bool draft_causal = true;
+    // Whether the drafter runs on a tensor group; shard::check_plan refuses a width above 1 for one that does not, at load.
+    bool draft_groups = true;
     // The positions at a history's start the drafter keeps no row for, which its views carry (KVView::first) and its pooled groups count from.
     size_t draft_first = 0;
     // A paired drafter's target layer for each stage, none where it keeps its own cache: a stage's parts read that layer's KV and state views of the history on the head's device, as they stand (DraftStep).
