@@ -1,6 +1,6 @@
 #!/bin/sh
 # sync-upstream.sh: bring upstream llmx into the fork (run from the repo, on a clean mi50-qwen4).
-#   remotes: upstream = github.com/mxxm-t/llmx (read only), origin = the fork's Forgejo remote
+#   remotes: upstream = a Forgejo mirror of upstream (the mirror of github.com/mxxm-t/llmx, read only), origin = the fork's Forgejo remote
 #   1. origin's main becomes upstream's main, untouched (Forgejo: compare main...mi50-qwen4 is everything we changed)
 #   2. upstream's main is merged into mi50-qwen4; on a conflict the merge stops for you to resolve
 # Then build and run the gates (tools/mi50/vm: tg.sh, ppl.sh, spec.sh with DM 3 and 5, gen.sh) before pushing mi50-qwen4.

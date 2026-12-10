@@ -1101,7 +1101,52 @@ extern "C" __global__ void llmx_norm_rope(float* dst, const float* src, unsigned
 }
 
 // One value of a K or V row into its KV block, in the side's type (f16 when half).
+// mi50-qwen4: LLMX_KV8 keeps an f16 side as 8-bit rows (side format 2): each row of 256 values is 256 int8 codes, then 8 f16 scales,
+// one a 32 (272 bytes against 512). `at` stays the element index the f16 form takes; readers turn a row's codes back into halves.
+constexpr unsigned kKv8Row = 272;
+__device__ __forceinline__ unsigned long long kv8_byte(unsigned long long at) { return (at >> 8) * kKv8Row + (at & 255u); }
+__device__ __forceinline__ float kv8_scale(const void* base, unsigned long long at) {
+    return __half2float(((const __half*)((const unsigned char*)base + (at >> 8) * kKv8Row + 256u))[(at & 255u) >> 5]);
+}
+__device__ __forceinline__ unsigned kv8_pair(int c0, int c1, float s) {
+    return (unsigned)__half_as_ushort(__float2half_rn((float)c0 * s)) | ((unsigned)__half_as_ushort(__float2half_rn((float)c1 * s)) << 16);
+}
+__device__ __forceinline__ int kv8_code(unsigned w, int b) { return (int)(signed char)((w >> (8 * b)) & 0xffu); }
+// Eight halves of a side's row from element `at` (a multiple of 8): the f16 form's 16 bytes, or the 8-bit form's codes times their scale.
+__device__ __forceinline__ uint4 kv_h8(const void* base, unsigned long long at, int fmt) {
+    if (fmt != 2) return *(const uint4*)((const __half*)base + at);
+    const uint2 c = *(const uint2*)((const unsigned char*)base + kv8_byte(at));
+    const float s = kv8_scale(base, at);
+    return make_uint4(kv8_pair(kv8_code(c.x, 0), kv8_code(c.x, 1), s), kv8_pair(kv8_code(c.x, 2), kv8_code(c.x, 3), s),
+                      kv8_pair(kv8_code(c.y, 0), kv8_code(c.y, 1), s), kv8_pair(kv8_code(c.y, 2), kv8_code(c.y, 3), s));
+}
+// Four halves from `at` (a multiple of 4).
+__device__ __forceinline__ uint2 kv_h4(const void* base, unsigned long long at, int fmt) {
+    if (fmt != 2) return *(const uint2*)((const __half*)base + at);
+    const unsigned c = *(const unsigned*)((const unsigned char*)base + kv8_byte(at));
+    const float s = kv8_scale(base, at);
+    return make_uint2(kv8_pair(kv8_code(c, 0), kv8_code(c, 1), s), kv8_pair(kv8_code(c, 2), kv8_code(c, 3), s));
+}
+// One value as a float in the side's format.
+__device__ __forceinline__ float kv_get(const void* base, unsigned long long at, int fmt) {
+    if (fmt == 2) return __half2float(__float2half_rn((float)((const signed char*)base)[kv8_byte(at)] * kv8_scale(base, at)));
+    return fmt ? __half2float(((const __half*)base)[at]) : ((const float*)base)[at];
+}
+
+// One value of a K or V row into its KV block, in the side's type (f16 when half). The 8-bit form (half 2) takes a row's 32 values
+// from 32 consecutive lanes of a wave, every one of them storing (each call site's threads run the row's values in order).
 __device__ inline void kv_store(void* cache, unsigned long long at, float x, int half) {
+    if (half == 2) {
+        float a = fabsf(x);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, shuffle_xor(a, o));
+        const __half sh = __float2half_rn(a * (1.0f / 127.0f));
+        const float s = __half2float(sh);
+        const int q = s > 0.0f ? max(-127, min(127, (int)rintf(x / s))) : 0;
+        ((signed char*)cache)[kv8_byte(at)] = (signed char)q;
+        if ((at & 31u) == 0) ((__half*)((unsigned char*)cache + (at >> 8) * kKv8Row + 256u))[(at & 255u) >> 5] = sh;
+        return;
+    }
     if (half) ((__half*)cache)[at] = __float2half_rn(x);
     else ((float*)cache)[at] = x;
 }
@@ -2902,7 +2947,7 @@ __device__ inline void attention_chunk(const float* Q, float* part, const void* 
         if (valid) {
             const unsigned long long at = (((unsigned long long)blocks[pos / bt] * heads_kv + kvh) * bt + pos % bt) * dim;
             for (int d = quarter; d < dim; d += 4) {
-                const float kd = k_half ? __half2float(((const __half*)kc)[at + d]) : ((const float*)kc)[at + d];
+                const float kd = kv_get(kc, at + d, k_half);
                 s = fmaf(q[d], kd, s);
             }
         }
@@ -2940,7 +2985,7 @@ __device__ inline void attention_chunk(const float* Q, float* part, const void* 
                 if (SPARSE && tok[j] == ~0u) continue;
                 const int pj = SPARSE ? (int)tok[j] : begin + base + j;
                 const unsigned long long at = (((unsigned long long)blocks[pj / bt] * heads_kv + kvh) * bt + pj % bt) * dim + t;
-                const float vd = v_half ? __half2float(((const __half*)vc)[at]) : ((const float*)vc)[at];
+                const float vd = kv_get(vc, at, v_half);
                 v = fmaf(sc[j], vd, v);
             }
             acc = v;
@@ -2971,9 +3016,9 @@ extern "C" __global__ void llmx_sparse_attention_chunk(const float* Q, float* pa
 }
 
 // Eight values of a K or V row from `i`, as floats: one 16-byte load of halves, or two of floats.
-__device__ inline void load8(const void* base, unsigned long long i, bool half, float v[8]) {
+__device__ inline void load8(const void* base, unsigned long long i, int half, float v[8]) {
     if (half) {
-        const uint4 w = *(const uint4*)((const __half*)base + i);
+        const uint4 w = kv_h8(base, i, half);
         const unsigned words[4] = {w.x, w.y, w.z, w.w};
         for (int k = 0; k < 4; ++k) {
             v[2 * k] = __half2float(__ushort_as_half((unsigned short)(words[k] & 0xffff)));
@@ -3130,8 +3175,8 @@ __device__ inline void attention_tile(const float* Q, float* O, const void* kc, 
             const unsigned long long base = ((unsigned long long)((const GPU_CONSTANT_SPACE int*)blocks)[bi] * heads_kv + kvh) * bt + bo;
             if (t0 + sj < tile_end) {
                 const unsigned long long at = (base + sj) * DIM + sd;
-                kw = *(const uint4*)((const __half*)kc + at);
-                vw = *(const uint4*)((const __half*)vc + at);
+                kw = kv_h8(kc, at, k_half);
+                vw = kv_h8(vc, at, v_half);
             }
             bo += TK;
             if (bo >= bt) bo = 0, ++bi;
@@ -3142,8 +3187,8 @@ __device__ inline void attention_tile(const float* Q, float* O, const void* kc, 
             kw = make_uint4(0u, 0u, 0u, 0u), vw = kw;
             if (t < tile_end) {
                 const unsigned long long at = (((unsigned long long)blocks[t / bt] * heads_kv + kvh) * bt + t % bt) * DIM + (lid % (DIM / 8)) * 8;
-                kw = *(const uint4*)((const __half*)kc + at);
-                vw = *(const uint4*)((const __half*)vc + at);
+                kw = kv_h8(kc, at, k_half);
+                vw = kv_h8(vc, at, v_half);
             }
             return;
         }
@@ -3822,8 +3867,8 @@ __device__ inline void sparse_vec_grouped(const float* Q, float* O, const void* 
             if (id >= (unsigned)len) return false;
             const int t = (int)id;
             const unsigned long long at = (((unsigned long long)blocks[t / bt] * heads_kv + kvh) * bt + t % bt) * DIM + d0;
-            kw = *(const uint4*)((const __half*)kc + at);
-            vw = *(const uint4*)((const __half*)vc + at);
+            kw = kv_h8(kc, at, k_half);
+            vw = kv_h8(vc, at, v_half);
             return true;
         };
         const auto unpack = [](const uint4& w, float v[8]) {
@@ -3941,8 +3986,8 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_sparse_attention_
         if (id >= (unsigned)len) return false;
         const int t = (int)id;
         const unsigned long long at = (((unsigned long long)blocks[t / bt] * heads_kv + kvh) * bt + t % bt) * DIM + d0;
-        kw = *(const uint2*)((const __half*)kc + at);
-        vw = *(const uint2*)((const __half*)vc + at);
+        kw = kv_h4(kc, at, k_half);
+        vw = kv_h4(vc, at, v_half);
         return true;
     };
     const auto unpack = [](const uint2& w, float v[4]) {
@@ -4039,9 +4084,9 @@ extern "C" __global__ void __launch_bounds__(kThreads, 2) llmx_sparse_attention_
 struct SparseRaw {
     uint4 a, b;
 };
-template <bool HALF> __device__ __forceinline__ SparseRaw sparse_raw(const void* base, unsigned long long i) {
+template <bool HALF> __device__ __forceinline__ SparseRaw sparse_raw(const void* base, unsigned long long i, int fmt = 1) {
     SparseRaw w;
-    if (HALF) w.a = *(const uint4*)((const __half*)base + i);
+    if (HALF) w.a = kv_h8(base, i, fmt);
     else w.a = *(const uint4*)((const float*)base + i), w.b = *(const uint4*)((const float*)base + i + 4);
     return w;
 }
@@ -4062,7 +4107,7 @@ template <bool HALF> __device__ __forceinline__ void sparse_cvt(const SparseRaw&
 template <bool KH, bool VH>
 __device__ inline void sparse_vec_phased(const float* Q, float* O, const void* kc, const void* vc, const int* table, const int* firsts, const int* ends, int n_head,
                                          int heads_kv, int bt, float scale, int nsplit, int chunk, float* partials, const unsigned* ids, int stride, unsigned shift,
-                                         int groups, float* pool, unsigned* rows, float (*ms)[8], float (*ls)[8]) {
+                                         int groups, float* pool, unsigned* rows, float (*ms)[8], float (*ls)[8], int kf = 1, int vf = 1) {
     constexpr int DIM = 256, G = 4, LANES = 32, STREAMS = kThreads / LANES, SLOTS = kThreads;
     float* sc_l = pool;                            // [G][SLOTS]
     float2* cw_l = (float2*)(pool + G * SLOTS);   // [SLOTS][G]
@@ -4090,11 +4135,11 @@ __device__ inline void sparse_vec_phased(const float* Q, float* O, const void* k
         }
         unsigned row = stream < n ? rows[stream] : ~0u;
         SparseRaw kr = {};
-        if (row != ~0u) kr = sparse_raw<KH>(kc, (unsigned long long)row * DIM + d0);
+        if (row != ~0u) kr = sparse_raw<KH>(kc, (unsigned long long)row * DIM + d0, kf);
         for (int s = stream; s < n; s += STREAMS) {
             const unsigned rown = s + STREAMS < n ? rows[s + STREAMS] : ~0u;
             SparseRaw krn = {};
-            if (rown != ~0u) krn = sparse_raw<KH>(kc, (unsigned long long)rown * DIM + d0);
+            if (rown != ~0u) krn = sparse_raw<KH>(kc, (unsigned long long)rown * DIM + d0, kf);
             if (row != ~0u) {
                 float k8[8], part[G];
                 sparse_cvt<KH>(kr, k8);
@@ -4155,11 +4200,11 @@ __device__ inline void sparse_vec_phased(const float* Q, float* O, const void* k
     {
         unsigned row = stream < n ? rows[stream] : ~0u;
         SparseRaw vr = {};
-        if (row != ~0u) vr = sparse_raw<VH>(vc, (unsigned long long)row * DIM + d0);
+        if (row != ~0u) vr = sparse_raw<VH>(vc, (unsigned long long)row * DIM + d0, vf);
         for (int s = stream; s < n; s += STREAMS) {
             const unsigned rown = s + STREAMS < n ? rows[s + STREAMS] : ~0u;
             SparseRaw vrn = {};
-            if (rown != ~0u) vrn = sparse_raw<VH>(vc, (unsigned long long)rown * DIM + d0);
+            if (rown != ~0u) vrn = sparse_raw<VH>(vc, (unsigned long long)rown * DIM + d0, vf);
             if (row != ~0u) {
                 float v8[8];
                 const float4 c01 = ((const float4*)cw_l)[s * 2], c23 = ((const float4*)cw_l)[s * 2 + 1];
@@ -4220,13 +4265,13 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_sparse_attention_vec
     __shared__ float pool[12 * kThreads];
     if (ends[blockIdx.x / nsplit / (n_head / 4)] == 0) return;
     if (k_half && v_half)
-        sparse_vec_phased<true, true>(Q, O, kc, vc, table, firsts, ends, n_head, heads_kv, bt, scale, nsplit, chunk, partials, ids, stride, shift, groups, pool, rows, ms, ls);
+        sparse_vec_phased<true, true>(Q, O, kc, vc, table, firsts, ends, n_head, heads_kv, bt, scale, nsplit, chunk, partials, ids, stride, shift, groups, pool, rows, ms, ls, k_half, v_half);
     else if (!k_half && !v_half)
         sparse_vec_phased<false, false>(Q, O, kc, vc, table, firsts, ends, n_head, heads_kv, bt, scale, nsplit, chunk, partials, ids, stride, shift, groups, pool, rows, ms, ls);
     else if (k_half)
-        sparse_vec_phased<true, false>(Q, O, kc, vc, table, firsts, ends, n_head, heads_kv, bt, scale, nsplit, chunk, partials, ids, stride, shift, groups, pool, rows, ms, ls);
+        sparse_vec_phased<true, false>(Q, O, kc, vc, table, firsts, ends, n_head, heads_kv, bt, scale, nsplit, chunk, partials, ids, stride, shift, groups, pool, rows, ms, ls, k_half, 1);
     else
-        sparse_vec_phased<false, true>(Q, O, kc, vc, table, firsts, ends, n_head, heads_kv, bt, scale, nsplit, chunk, partials, ids, stride, shift, groups, pool, rows, ms, ls);
+        sparse_vec_phased<false, true>(Q, O, kc, vc, table, firsts, ends, n_head, heads_kv, bt, scale, nsplit, chunk, partials, ids, stride, shift, groups, pool, rows, ms, ls, 1, v_half);
 }
 
 // The splits of one (row, head) merged (the Vulkan split merge's order, attention_merge.comp): the largest maximum, then the sums in split order, a split without tokens weighing nothing.

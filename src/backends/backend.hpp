@@ -423,6 +423,17 @@ inline size_t blocks_for(size_t tokens, size_t block_tokens) {
 // native is a model's declared cache format (docs/DEEPSEEK4.md, section 4.3), which a model resolves before its storages; K and V rows under it are F32.
 enum class KVType { f32, f16, native };
 inline size_t kv_elem_bytes(KVType t) { return t == KVType::f16 ? 2 : 4; }
+// mi50-qwen4: LLMX_KV8 stores an f16 cache side as 8-bit rows on the GPU backend: 256 int8 codes then 8 f16 scales a row of 256
+// values (kernels/f32.gpu, kv_store), 17/16 of a byte a value. Rows of 256 values only.
+inline bool kv8_on() {
+    static const bool on = std::getenv("LLMX_KV8") != nullptr;
+    return on;
+}
+// The bytes `values` of a side take, a whole number of 256-value rows under kv8.
+inline size_t kv_values_bytes(KVType t, size_t values) {
+    if (t == KVType::f16 && kv8_on()) return values / 256 * 272 + (values % 256 ? 272 : 0);
+    return values * kv_elem_bytes(t);
+}
 // The same three names on every backend.
 inline KVType kv_type_of(const std::string& name) {
     if (name == "f32") return KVType::f32;

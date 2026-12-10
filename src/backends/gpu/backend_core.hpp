@@ -4276,13 +4276,17 @@ public:
     }
     // Rows of causal views below the tile rows, heads 256 wide, one rope stream and each gate beside its q head in raw, take a launch a row in row order once the call holds one row or a row reaches gated_shared_from.
     // The rule reads a row's own history, so a row has the same bits alone and beside others; views that take the tiles and every other call take the base's four calls.
+    // mi50-qwen4: a side's format for the kernels: 0 f32, 1 f16, 2 the 8-bit rows of LLMX_KV8 (kernels/f32.gpu, kv_store / kv_h8).
+    static int kv_format(KVType t) { return t == KVType::f16 ? (kv8_on() ? 2 : 1) : 0; }
     void gated_attention_layer(const GatedLayer& in, size_t layer, const KVView* views, size_t n_views, Slice out, int n_head, int n_head_kv, int head_dim, const OutputGate& g) override {
+        // mi50-qwen4: the fused gated builds hold their own row in f16 (llmx_attention_gated256); the 8-bit cache takes the base's calls.
+        if (kv8_on()) return Backend::gated_attention_layer(in, layer, views, n_views, out, n_head, n_head_kv, head_dim, g);
         const auto by_row = [&](const KVView& v) { return v.causal && !v.window && !v.first && (v.extent ? v.extent : v.nq) < dev_.profile.attention_tile_rows; };
         const bool shape = n_views && views && head_dim == 256 && in.streams.count == 1 && in.rope_dim && in.rope_dim % 2 == 0 && in.rope_dim <= (size_t)head_dim && in.pos && in.q_w.buffer &&
                            in.k_w.buffer && n_head > 0 && n_head_kv > 0 && n_head % n_head_kv == 0 && g.gate.buffer == in.raw.buffer && g.gate.offset == in.raw.offset + (size_t)head_dim &&
                            g.stride == 2 * (size_t)n_head * (size_t)head_dim && g.head_stride == 2 * (size_t)head_dim;
         const bool sharable = shape && in.rope_dim == 64 && n_head / n_head_kv >= 2 && n_head / n_head_kv <= 8 && (size_t)n_head_kv <= kDeltaCounters && kernels_[kAttentionGatedShared256] &&
-                              dev_.profile.gated_shared_from != SIZE_MAX && dev_.caps.subgroup_size == 64 && storage(views[0]).k_type() == KVType::f16 && storage(views[0]).v_type() == KVType::f16;
+                              dev_.profile.gated_shared_from != SIZE_MAX && dev_.caps.subgroup_size == 64 && storage(views[0]).k_type() == KVType::f16 && storage(views[0]).v_type() == KVType::f16 && !kv8_on();
         bool rows_go = false, all_by_row = true;
         for (size_t i = 0; shape && i < n_views; ++i) {
             if (!views[i].nq) continue;
@@ -4441,7 +4445,7 @@ public:
         const int* np = sp + (windowed ? starts.size() : 0);
         const int* tp = np + nr;
         int ratio = n_head / n_head_kv, bt = (int)kBlockTokens;
-        int kh = s.k_type() == KVType::f16, vh = s.v_type() == KVType::f16;
+        int kh = kv_format(s.k_type()), vh = kv_format(s.v_type());
         float scale = 1.0f / std::sqrt((float)head_dim);
         if (terms) {
             attend_terms(*terms, views, n_views, ends, out, q, o, kc, vc, tp, fp, ep, windowed ? sp : nullptr, rows, n_head, n_head_kv, head_dim, kh, vh, scale, gate);
@@ -4508,7 +4512,7 @@ public:
         // An f16 cache of 128- or 256-wide heads takes the tiles that stage halves where the module has them, with the f32 staging's bits (kernels/f32.gpu).
         // Where its module loaded, the 256-wide one is the gfx906 assembly, which stages whole tiles of 8 tokens and so needs blocks of a multiple of 8; it has its twin's bits.
         static_assert(kBlockTokens % 8 == 0 && kThreads == 256, "llmx_attention_tile256_gfx906 stages 8 tokens a tile in groups of 256 threads");
-        const bool hand = kernels_[kAttentionTile256Gfx906] && head_dim == 256 && kh && vh;
+        const bool hand = kernels_[kAttentionTile256Gfx906] && head_dim == 256 && kh == 1 && vh == 1;   // mi50-qwen4: the asm tile reads f16 only
         const Kernel plain = head_dim == 256 ? kAttentionTile256 : head_dim == 64 ? kAttentionTile64 : kAttentionTile;
         const Kernel halves = hand ? kAttentionTile256Gfx906 : head_dim == 256 ? kAttentionTile256Halves : kAttentionTileHalves;
         launch(kh && vh && head_dim != 64 && kernels_[halves] ? halves : plain, (unsigned)(tiles * n_head), 1, args);
@@ -4653,7 +4657,7 @@ public:
         const int* fp = (const int*)pass_arg(set.data(), set.size() * sizeof(int32_t));
         const int* ep = fp + rows;
         const int* tp = ep + rows + wide.size();
-        int ratio = n_head / n_head_kv, bt = (int)kBlockTokens, kh = s.k_type() == KVType::f16, vh = s.v_type() == KVType::f16, stride = (int)slots, ng = (int)groups;
+        int ratio = n_head / n_head_kv, bt = (int)kBlockTokens, kh = kv_format(s.k_type()), vh = kv_format(s.v_type()), stride = (int)slots, ng = (int)groups;
         float scale = 1.0f / std::sqrt((float)head_dim);
         if (head_dim == 128 || head_dim == 256) {
             // The leading tiled rows are not launched; tiled rows past a sparse one get zeros from the merge (SPARSE) and are written over by the tile after it.
@@ -5979,8 +5983,8 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
         t.vc = as_gpu<Api>(*s.v_buffer(layer)).data();
         t.blocks = (const int*)pass_arg(targets.data(), targets.size() * sizeof(int32_t));
         t.slots = t.blocks + t.rows;
-        t.k_half = s.k_type() == KVType::f16;
-        t.v_half = s.v_type() == KVType::f16;
+        t.k_half = kv_format(s.k_type());
+        t.v_half = kv_format(s.v_type());
         return t;
     }
     // Host values a kernel reads, copied into the argument ring.

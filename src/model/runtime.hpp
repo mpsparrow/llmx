@@ -454,8 +454,9 @@ inline size_t kv_tokens(const ModelPlan& plan, const ModelOptions& options) {
 
 // The bytes one layer of `shape` keeps per position: K and V at the requested types, with any auxiliary row kept in F32.
 inline size_t kv_bytes_per_position(backend::KVShape shape, const ModelOptions& options, size_t auxiliary = 0) {
-    return backend::size_add(backend::size_mul(backend::size_mul(shape.heads, shape.dim),
-                             backend::kv_elem_bytes(options.kv_k) + backend::kv_elem_bytes(options.kv_v)),
+    // mi50-qwen4: a side's rows in its stored form (backend::kv_values_bytes: 8-bit under LLMX_KV8).
+    const size_t values = backend::size_mul(shape.heads, shape.dim);
+    return backend::size_add(backend::size_add(backend::kv_values_bytes(options.kv_k, values), backend::kv_values_bytes(options.kv_v, values)),
                              backend::size_mul(auxiliary, backend::aux_elem_bytes()));
 }
 inline size_t kv_bytes_per_position(const ModelPlan& plan, const ModelOptions& options, size_t auxiliary = 0) {

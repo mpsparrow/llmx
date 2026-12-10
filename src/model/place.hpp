@@ -248,7 +248,7 @@ inline Footprint footprint(const ModelWeights& weights, const ModelPlan& plan, c
         if (keeps_kv(layer)) {
             const size_t tokens = kv_tokens(plan, options), plane = backend::size_mul(tokens, backend::size_mul(kept.kv_heads, kept.head_dim));
             bytes = backend::size_mul(tokens, kv_bytes_per_position(kept, options, layer.kv_aux_floats()));
-            const size_t k = backend::size_mul(plane, backend::kv_elem_bytes(options.kv_k)), v = backend::size_mul(plane, backend::kv_elem_bytes(options.kv_v));
+            const size_t k = backend::kv_values_bytes(options.kv_k, plane), v = backend::kv_values_bytes(options.kv_v, plane);
             for (size_t b : {k, v, bytes - k - v})
                 if (b) buffers.push_back(b);
         }

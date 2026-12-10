@@ -7,7 +7,7 @@ MTP drafting on and off, and tool calls through Open WebUI.
 
 ## The fork and upstream
 
-`origin` (the fork's Forgejo remote) holds two branches: `main`, upstream llmx's main as it is, and `mi50-qwen4`,
+`origin` (the fork's Forgejo remote, a fork of the mirror a Forgejo mirror of upstream) holds two branches: `main`, upstream llmx's main as it is, and `mi50-qwen4`,
 ours on top of it (merges of upstream main, never a rewrite). Forgejo's compare `main...mi50-qwen4` shows everything this fork
 changes; each change of substance is marked `mi50-qwen4` in a comment where it sits (one-line wiring, such as kernel lists and constants, is not). `sync-upstream.sh` moves `main` to upstream's
 and merges it into `mi50-qwen4`; build and run the gates before pushing the merge.
@@ -315,6 +315,25 @@ per-token perplexity run with f16 keys), 24 down stacks kept the file's rows bes
 
 Decode budget at 100k (build105, a token): hcx_entry 1378 us (77 launches), Q8_0 rows 2010, routed MoE 2285, head 601, route
 548, GDN 515, sparse attention 650, selection 325, scores 322; wall - kernels ~950 us.
+
+## 8-bit KV, Q8_0 MTP head, two sequences (2026-12-10; build111)
+
+**`LLMX_KV8`**: an f16 cache side stored as 8-bit rows: each 256-value K or V row is 256 int8 codes then 8 f16 scales, one a
+32 (272 bytes against 512). `kv_store` quantizes a row's 32 values across 32 lanes (absmax, the f16-rounded scale), and every
+reader turns codes back into halves as it loads (`kv_h8` / `kv_h4` / `kv_get` / `load8`), so each attention kernel runs its f16
+path unchanged. The hand-written gfx906 prompt tile and the fused gated builds read f16 only and are skipped under it. Gates:
+decode ppl 5.60232 -> 5.61677 (+0.26%), 6144 3.94498 -> 3.9573, prompt 8192 3.95713 -> 3.95044, drafting identity DM 3.
+Decode at 32k, mode-corrected kernels 8851 -> 8843 us a token (sparse attention +15% on the unpacking, merge -10%).
+A QSA layer's token 2368 -> 1408 bytes (f16 indexer keys). Capacity at production's flags: 264,192 -> 340,352 tokens with one
+sequence, and **416,320 with `--max-seqs 2`** (each request capped by `--ctx-size 300000`).
+
+**Q8_0 MTP head**: Unsloth's shard 1 carries Qwen's 12-07 MTP weights as Q5_K; ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf` holds
+them in Q8_0 (the head Ruby 2.0 ships). Grafted into our shard (home-lab `ai/llmx/graft_q8_head.py`, the hc down/inject split
+kept). Decode ppl the same (no drafting), drafting identity; greedy code 512 tokens, two prompts: 140.2 -> 167.0 and 150.5 ->
+153.1 tok/s (drafts kept 86/70/57% -> 82/70/57% and 81/63/44% -> 83/65/47%).
+
+**`--max-seqs 2 --ctx-size 300000`** (KV8, Q8_0 head): greedy code and prose replies alone 159.0 / 112.2 tok/s; both at once
+79.7 / 80.7 each, 157.6 tok/s together, texts identical to their runs alone.
 
 ## Inside one hcx call (stamps, one cold 1-row call; the device's wall clock is 25 MHz, 40 ns a tick)
 

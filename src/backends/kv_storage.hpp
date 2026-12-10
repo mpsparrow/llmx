@@ -170,8 +170,9 @@ protected:
         size_t total = 0;
         for (size_t l = 0; l < layers; ++l) {
             const size_t values = size_mul(size_mul(shapes_[l].heads, block_tokens), shapes_[l].dim);
-            kblock_[l] = size_mul(values, kv_elem_bytes(kt));
-            vblock_[l] = size_mul(values, kv_elem_bytes(vt));
+            if (kv8_on() && shapes_[l].dim != 256 && (kt == KVType::f16 || vt == KVType::f16)) fail("LLMX_KV8 takes rows of 256 values only");
+            kblock_[l] = kv_values_bytes(kt, values);
+            vblock_[l] = kv_values_bytes(vt, values);
             total = size_add(total, size_add(kblock_[l], vblock_[l]));
         }
         for (size_t l = 0; l < layers; ++l) {

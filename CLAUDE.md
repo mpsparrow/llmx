@@ -6,9 +6,10 @@ the full record of experiments: `tools/mi50/README.md`.
 
 ## Where things are
 
-- **Repo**: `the fork's Forgejo remote`, a Forgejo fork of a mirror of `github.com/mxxm-t/llmx`. Branches:
-  `main` = upstream untouched, `mi50-qwen4` = ours (merges of upstream, never rebased). Local remotes: `origin` = Forgejo,
-  `upstream` = GitHub (push disabled). `tools/mi50/sync-upstream.sh` updates `main` and merges it into `mi50-qwen4`; then build
+- **Repo**: `the fork's Forgejo remote` (local `~/Repos/llmx`), a Forgejo fork of the user's mirror
+  `a Forgejo mirror of upstream` of `github.com/mxxm-t/llmx` (the old `llmx-gfx906` is archived). Branches:
+  `main` = upstream untouched, `mi50-qwen4` = ours (merges of upstream, never rebased). Local remotes: `origin` = the fork,
+  `upstream` = the mirror (push disabled). `tools/mi50/sync-upstream.sh` updates `main` and merges it into `mi50-qwen4`; then build
   and run the gates before pushing. The user pushes (no credentials on the workstation).
 - **Production**: the user's home-lab repo (`~/Repos/home-lab-config`, VM clone `/home/user/home-lab-config`), `docker/llmx`:
   `build-image.sh` compiles this branch (`/home/user/llmx/src`, `build-release`) with ROCm 7.2.1's compiler over the official
@@ -131,6 +132,7 @@ cycle's depth (`spec::draft_depths`), so `--draft-max` is a cap (`llmx generate`
 | `LLMX_AUX_F16`: Qwen4's indexer keys (raw + pooled, 640 of 2688 B a token a QSA layer) as f16 | KV capacity 203264 -> 249856 (ubatch 1536), 264192 at 1152 (full 262k); ppl level |
 | lv4 packs in place (4096-row staging) | a tight KV budget no longer leaves stacks in file rows beside lv4 ones (wrong logits) |
 | `LLMX_FIT_REPORT=1`: the fit's memory parts on stderr | diagnosis |
+| `LLMX_KV8`: f16 K/V stored as 8-bit rows (256 int8 + 8 f16 scales, 272 B a 256-value row), readers unpack to halves | capacity 264k -> 340k (one seq), 416k with `--max-seqs 2`; ppl +0.26%, decode level |
 
 Served (draft 3), official / 12-07 morning (ubatch 512) / 12-07 overnight (ubatch 1536, production since): prose 102.3 / 108.2 /
 118.5, code 123.4 / 134.0 / 144.5, prompts 12.7k 1061 / 1053 / 1383, 50k 928 / 925 / 1299, 107k 807 / 802 / 1233, 171k 705 / 700 /

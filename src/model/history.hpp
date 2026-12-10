@@ -971,7 +971,7 @@ inline std::string Model::host_identity() const {
         for (int x : v) t += (t.empty() ? "" : ",") + std::to_string(x);
         return t;
     };
-    s += "kv " + std::string(backend::kv_type_name(options_.kv_k)) + " " + backend::kv_type_name(options_.kv_v) + "\n";
+    s += "kv " + std::string(backend::kv_type_name(options_.kv_k)) + " " + backend::kv_type_name(options_.kv_v) + (backend::kv8_on() ? " kv8" : "") + "\n";
     // A scaled rope changes every history's bits; the unscaled one adds nothing, so its identities are the ones before YaRN.
     s += arch_->rope_policy().identity();
     for (size_t i = 0; i < devices_.size(); ++i) {
