@@ -5633,7 +5633,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
                                                            "llmx_rb_up_q5_k", "llmx_rb_down_q5_k", "llmx_rb_down_q6_k", "llmx_rbv_up_q4_k", "llmx_rbv_up_q5_k", "llmx_rbv_down_q5_k",
                                                            "llmx_rbv_down_q6_k", "llmx_pack_lv4", "llmx_lv4g_q4_k", "llmx_lv4g_q5_k", "llmx_lv4g_q5_k_512", "llmx_lv4g_q6_k_512", "llmx_lv4t_q4_k",
                                                            "llmx_lv4t_q5_k", "llmx_lv4t_q6_k", "llmx_lv4m_q4_k", "llmx_lv4m_q5_k", "llmx_lv4m_q6_k", "llmx_lv4n_q4_k", "llmx_lv4n_q5_k",
-                                                           "llmx_lv4n_q6_k", "llmx_lv4s_q4_k", "llmx_lv4s_q5_k", "llmx_lv4s_q6_k"}; "llmx_q4_kt_rows8_1"};
+                                                           "llmx_lv4n_q6_k", "llmx_lv4s_q4_k", "llmx_lv4s_q5_k", "llmx_lv4s_q6_k"};
     // A type's twin kernels by form and columns, with its routed builds' break-evens and tile extents (docs/src/backends-gpu.md, weight types).
     // kKernels marks a build the type lacks.
     struct TwinKernels {
