@@ -10848,7 +10848,7 @@ extern "C" __global__ void llmx_expert_round(const unsigned* ids, unsigned* out,
 }
 
 // ---- mi50-qwen4: the fused step's route for up to 16 rows of h (a decode row or an MTP verify window) at 2048 wide, an F32 router
-// and an F32 row gate (tools/mi50/routebench). llmx_moe_step_route gives each router row one wave and reads the router again for
+// and an F32 row gate. llmx_moe_step_route gives each router row one wave and reads the router again for
 // every row of h; here two waves share a router row, every lane's 16 weights in one coalesced batch of 16-byte loads, and each
 // weight serves every row of h. Block NE / 2 takes the row gate; the twin of h as llmx_moe_step_route makes it; the last block out
 // routes each row with mf_route (the same picks for the same scores, which sum in another order, and a row's sums are its own).

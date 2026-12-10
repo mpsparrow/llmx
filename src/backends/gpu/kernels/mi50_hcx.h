@@ -15,7 +15,7 @@
 //   phase 2: every block makes each row's low = silu(scale * sum_h rr_h * down_h) and its twin; 512 up units (16 rows of one stream
 //            and 32-value chunk, 4352 bytes) over the grid; a chunk's last unit to finish (a counter a chunk) mixes it for every row
 //            and writes out and its twin. No second grid barrier.
-// Included inside a namespace by int16.gpu (mi50_hcx, after rows.h) and by tools/mi50/hcx.gpu (hcbench), each defining the kernels
+// Included inside a namespace by int16.gpu (mi50_hcx, after rows.h), defining the kernels
 // (llmx_hcx_entry, llmx_hcx_entry4) around hcx<>; the same text in both, so the harness times the engine's code.
 #pragma once
 // HCX_STAMPS (harness only): thread 0 of each block writes s_memrealtime (the device's wall clock, one for the whole device) at the phase

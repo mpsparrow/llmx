@@ -1,6 +1,6 @@
 // mi50-qwen4: Q6_K rows at a 2048-value width (Qwen4-35B-A3B's LM head, 248320 rows, and the draft head's first rows) for 1 to
 // 4 generated columns, on gfx906 (64-lane waves, the 8-bit dot). Included inside int16.gpu's namespace after k_rows, which
-// supplies RowCall, row_of and store_sums; tools/mi50/headk.gpu includes it the same way for headbench.
+// supplies RowCall, row_of and store_sums.
 //
 // Why: k_rows' Q6_K lane (Q6KLane) loads its 32 bytes as sixteen 16-bit loads (a block is 210 bytes, 2-byte aligned), and every
 // lane re-reads its twin values from cache for every row: the head runs at 290 GB/s at 4 columns, ~400 at one.
@@ -8,7 +8,7 @@
 // positions 8 (l % 4) to + 8): 24 bytes of ql and qh as three 8-byte runs, read exactly once, and its twin values (four 8-value
 // runs a column) stay in registers for the whole call. A wave takes R rows a step, all their loads issued before any product,
 // and sums the R x C values by one transposed tree (store_sums). Every row's arithmetic is the same at every column count.
-// tools/mi50/headbench: 248320 rows, 1 column 600 us (694 GB/s), 4 columns 776 us; in the model 1437 -> 712 us at 4 columns.
+// Measured: 248320 rows, 1 column 600 us (694 GB/s), 4 columns 776 us; in the model 1437 -> 712 us at 4 columns.
 #pragma once
 
 // Eight bytes at a 2-byte aligned p: V 0 as one 8-byte load (gfx9 runs unaligned loads), V 1 as three aligned dwords and byte_align.

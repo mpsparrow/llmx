@@ -6067,7 +6067,7 @@ kHalf8x1, kHalf8x1p, kHalf8x1r2, kHalf8x1s1, kHalf8x1r2s1, kHalf8x1r2s4, kHalf8x
     // A sparse row's slots a split, doubled from the profile's until the splits fit a block.
     // mi50-qwen4: a call of at most kDecodeSparseRows rows (a decode row, an MTP verify window) takes kDecodeSparseIds: Qwen4's 16
     // heads at 9 splits of 256 are 144 blocks, whose per-slot load chains ran 56 us a layer once ~250 tokens were generated
-    // (tools/mi50, attn.sh); 33 splits of 64 run 27 us plus a 10 us merge. Every such call takes the same splits, so a row keeps its
+    // ; 33 splits of 64 run 27 us plus a 10 us merge. Every such call takes the same splits, so a row keeps its
     // bits in every verify window; a prompt's calls keep the profile's 256, where more splits slowed the grouped build.
     static constexpr size_t kDecodeSparseRows = 16, kDecodeSparseIds = 64;
     size_t sparse_split_ids(size_t slots, size_t rows) const {

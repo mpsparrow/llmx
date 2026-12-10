@@ -7019,7 +7019,7 @@ __device__ inline void down_rows1(const MfDown& a) {
     LLMX_STEP_DOWN_CN(name, KT, 1, QT)            \
     LLMX_STEP_DOWN_CN(name##_c2, KT, 2, QT)       \
     LLMX_STEP_DOWN_CN(name##_c4, KT, 4, QT)
-// mi50-qwen4: the fused step's gate/up and down as one launch (backend_core.hpp moe_step, tools/mi50/OVERNIGHT.md section 2): the
+// mi50-qwen4: the fused step's gate/up and down as one launch (backend_core.hpp moe_step): the
 // gate/up blocks first in the grid, each as its own launch ran it, then counting itself done (a release, then up_done + 1) once
 // its act and twin are written; then the down blocks, each waiting for every gate/up block (an acquire) before its own down. The
 // GPU dispatches blocks in order, so every gate/up block is placed before any down block that waits, which no gate/up block does.
@@ -7567,7 +7567,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) llmx_lv4n_q6_k(LLMX_GRID_
 #endif
 #endif
 
-// ---- mi50-qwen4: Qwen4-35B-A3B's hyper-connection entry on gfx906 (kernels/mi50_hcx.h; tools/mi50/hcx.gpu times the same code) ----
+// ---- mi50-qwen4: Qwen4-35B-A3B's hyper-connection entry on gfx906 (kernels/mi50_hcx.h) ----
 namespace mi50_hcx {
 #include "backends/gpu/kernels/mi50_hcx.h"
 } // namespace mi50_hcx

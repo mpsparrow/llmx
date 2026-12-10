@@ -6,22 +6,19 @@ the full record of experiments: `tools/mi50/README.md`.
 
 ## Where things are
 
-- **Repo**: `the fork's Forgejo remote` (local `~/Repos/llmx`), a Forgejo fork of the user's mirror
-  `a Forgejo mirror of upstream` of `github.com/mxxm-t/llmx` (the old `llmx-gfx906` is archived). Branches:
-  `main` = upstream untouched, `mi50-qwen4` = ours (merges of upstream, never rebased). Local remotes: `origin` = the fork,
-  `upstream` = the mirror (push disabled). `tools/mi50/sync-upstream.sh` updates `main` and merges it into `mi50-qwen4`; then build
-  and run the gates before pushing. The user pushes (no credentials on the workstation).
-- **Production**: the user's home-lab repo (`~/Repos/home-lab-config`, VM clone `/home/user/home-lab-config`), `docker/llmx`:
-  `build-image.sh` compiles this branch (`/home/user/llmx/src`, `build-release`) with ROCm 7.2.1's compiler over the official
-  `ghcr.io/mxxm-t/llmx:nightly-rocm10` runtime image as `llmx-mi50:local`; `docker compose up -d` serves `:11435` for Open WebUI
-  with `--dtype int8 --lookup-storage file --drafter embedded --draft-max 3`, `LLMX_DRAFT_VOCAB=65536`, host and disk prefix
-  caches. Its README holds the benchmark tables. The llama.cpp port in `docker/llama-cpp` is the backup.
-- **Test VM**: `<test-vm>` (user `user`; ask the user for the password), Ubuntu, 46 GB RAM, 10 CPUs, the MI50 passed through.
-  Working dir `/home/user/llmx`: `src/` is an rsync copy of this repo (not a git checkout; `tools/mi50/vm/sync.sh` from the
-  workstation with `SSHPASS` set), build dirs `src/build76` (the 2026-12-07 overnight build), `src/buildp7` (the 2026-12-07
-  morning production binary), `src/buildprod` (2026-12-06), `src/build72`-`75` (overnight steps); `hc/` harness builds; `prof/` traces. Models: `/home/user/models/llmx` (prepared files: shard 1 with
-  the hc matrices split, shard 2 the engram table), `/home/user/models/gguf` (Unsloth originals). Benchmark clients in
-  `/home/user/bench` (`llmxbench.py`, `longctx2.py`).
+- **Repo**: a fork of llmx (`github.com/mxxm-t/llmx`). Its `main` is upstream's main with our changes merged on top (merges of
+  upstream, never rebased); each change of substance is marked `mi50-qwen4` in a comment where it sits. Local remotes: `origin` =
+  the fork, `upstream` = a mirror of upstream (push disabled). `tools/mi50/sync-upstream.sh` merges upstream's main into `main`;
+  build and run the gates before pushing. The user pushes (no credentials on the workstation). Keep personal details (hosts,
+  addresses, names, emails) out of this repo: it may be published.
+- **Production**: a separate deployment repo builds `main` of this fork in Docker (ROCm 7.2.1's compiler, over upstream's
+  `ghcr.io/mxxm-t/llmx:nightly-rocm10` runtime image) and serves Qwen4-35B-A3B on port 11435 with
+  `--dtype int8 --lookup-storage file --drafter embedded --draft-max 3 --ubatch 1152 --max-seqs 2 --ctx-size 300000` and the
+  switches `LLMX_PROFILE=MI50 LLMX_LV4=1 LLMX_AUX_F16=1 LLMX_KV8=1 LLMX_DRAFT_VOCAB=65536 LLMX_DRAFT_RANK=<file>`.
+- **Test VM**: one MI50 passed through (ask the user for access), Ubuntu, 46 GB RAM, 10 CPUs. Working dir `/home/user/llmx`:
+  `src/` is an rsync copy of this repo (`tools/mi50/vm/sync.sh`), each build in `src/build<N>`; `prof/` traces. Models:
+  `/home/user/models/llmx` (the prepared files: shard 1 with the hc matrices split and the Q8_0 MTP head, shard 2 the engram
+  table). Benchmark clients in `/home/user/bench`.
 - **Scripts** (`tools/mi50/vm/`, copies of the VM's): `build.sh <dir>`, `run.sh <dir> args` (`LLMX_ENV`, `LLMX_ENV2`), `tg.sh`,
   `ppl.sh`, `spec.sh` (`DM`), `gen.sh`, `serve.sh`, `validate.sh`, `prof.sh` (`P`, `KV`), `profgen.sh`, `profserve.sh`, `hc.sh`,
   `full.sh`, `ppl_prompt.sh` (prompt-path perplexity), `ab.sh` (interleaved A/B with medians), `cap.sh` (KV capacity at

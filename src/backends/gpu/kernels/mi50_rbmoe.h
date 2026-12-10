@@ -305,7 +305,7 @@ extern "C" __global__ void __launch_bounds__(576) llmx_rb_down_q6_k(mi50_rb::Dow
 // A unit is a 256-value superblock of Q4_K (36 words) or Q5_K (44), or a 512-value pair of Q6_K superblocks (105 words, 420 bytes:
 // the pair keeps words whole). Row group g (64 rows) and unit u hold W 64 words: for quad q < W / 4 the 64 lanes' 16 bytes in
 // lane order (1 KB), then each tail word in lane order (256 bytes). Lane l of a wave reading unit u of row 64 g + l reads 16-byte
-// words its neighbours' sit beside, so a wave's load is 1 KB of whole lines (tools/mi50/rubymoe.cpp: Q4_K gate/up 20.2 us at one
+// words its neighbours' sit beside, so a wave's load is 1 KB of whole lines (a harness: Q4_K gate/up 20.2 us at one
 // row against 27.3 on the file's rows).
 namespace mi50_rb {
 

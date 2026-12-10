@@ -1,29 +1,23 @@
 # tools/mi50: kernel work for Qwen4-35B-A3B on one MI50 (gfx906)
 
-Branch `mi50-qwen4` of the llmx fork. Harnesses that compile one kernel file and time it outside the engine (seconds per
-iteration instead of a 5-minute build), and the record of what was measured. Every engine change is gated on: decode-path
+The llmx fork's record of what was measured for Qwen4-35B-A3B on one MI50 (the harnesses it names were removed once their
+work landed or was rejected; they are in the history). Every engine change is gated on: decode-path
 perplexity (`perplexity --per-token`, 4 x 1024 tokens, within rounding of the official build's 5.598), greedy text identical with
 MTP drafting on and off, and tool calls through Open WebUI.
 
 ## The fork and upstream
 
-`origin` (the fork's Forgejo remote, a fork of the mirror a Forgejo mirror of upstream) holds two branches: `main`, upstream llmx's main as it is, and `mi50-qwen4`,
-ours on top of it (merges of upstream main, never a rewrite). Forgejo's compare `main...mi50-qwen4` shows everything this fork
-changes; each change of substance is marked `mi50-qwen4` in a comment where it sits (one-line wiring, such as kernel lists and constants, is not). `sync-upstream.sh` moves `main` to upstream's
-and merges it into `mi50-qwen4`; build and run the gates before pushing the merge.
+The fork's `main` is upstream llmx's main with these changes merged on top (merges of upstream, never a rewrite); each change
+of substance is marked `mi50-qwen4` in a comment where it sits (one-line wiring, such as kernel lists and constants, is not).
+`sync-upstream.sh` merges upstream's main into `main`; build and run the gates before pushing the merge.
 
-## Harnesses
+## Tools here
 
 | File | What it does |
 |---|---|
-| `hcbench.cpp` + `hcx.gpu` | the hyper-connection entry (inject + mix) at 4 x 2048 streams, low rank 256, the engine's own code (`src/backends/gpu/kernels/mi50_hcx.h`): `time`, `check` (two kernels' outputs), `rowwise` (an N-row launch against N one-row launches, bit for bit), `stamps` (a `-DHCX_STAMPS` build: each phase's end over the blocks of one cold call); `HC_COLS`, `HC_NOBLK`, `HC_WARM`, `HC_THREADS` |
-| `calib.gpu` | calibration kernels: launch cost, a coalesced read of 2.2 MB, with and without a grid barrier, with stamps (`cal_up4s`), and straight-line against looped code (`cal_code_big` / `cal_code_loop`) |
-| `moebench.cpp` + `moek.gpu` + `mi50_k45.h` | an MoE step's routed gate/up rows (8 experts x 1024 x 2048, Q4_K / Q5_K) against a CPU dequantization; `MOE_SPREAD=1` reads 8 random experts of 256 |
-| `headbench.cpp` + `headk.gpu` | Q6_K rows at 2048 wide against the int8 twin (the LM head's 248320 rows): time, a CPU check, and `HB_BITS` (every column of an N-column run against the 1-column kernel, bit for bit) |
-| `attn.sh`, `segs.py`, `gaps.py`, `kdiff.py`, `bursts.py` | rocprofv3 trace tools: sparse attention by generated tokens; a drafted run split into plain / draft / verify passes; gaps between kernels; two traces' kernels a pass side by side |
-| `q8bench.cpp` + `q8k.gpu` | Q8_0 one-column rows: the engine's compiled kernels straight from a built module (`int16dot.hipfb`) against kernels under test (compile with `-DLLMX_DOT16`, as the engine's dot module), a CPU check, bits against the engine's, and plain-read ceilings |
-| `routebench.cpp` | the fused step's route launch (MfRoute) at 256 experts x 2048, F32, top-8: times kernels and compares their picks; `RT_ROWS` |
-| `hc_exp.gpu`, `hcx_v1.gpu`, `hcx_v2.gpu` | earlier hc kernel versions, kept for the measurements below |
+| `draft_corpus.py`, `draft_rank.py` | the model's own replies, then the vocabulary ranked by how often it writes each token (`LLMX_DRAFT_RANK`) |
+| `sync-upstream.sh` | merges upstream's main into the fork's main |
+| `vm/` | the test VM's build, gate, profile and benchmark scripts (`vm/README.md`) |
 
 ## Calibration (MI50, back-to-back launches)
 
